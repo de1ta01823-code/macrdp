@@ -105,6 +105,220 @@ impl MacInputHandler {
             inner: std::sync::Arc::clone(&self.inner),
         }
     }
+
+    /// Cloneable bridge used by `src/rdpei.rs` to inject multi-touch gestures,
+    /// trackpad continuous scrolling, pinch/rotate, and Apple Pencil events
+    /// into the same display coordinate space and modifier/button state machine
+    /// as mouse/keyboard input.
+    pub fn touch_bridge(&self) -> TouchBridge {
+        TouchBridge {
+            desktop_size: self.desktop_size.clone(),
+            click_signal: self.click_signal.clone(),
+            #[cfg(target_os = "macos")]
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// System-level 3-finger swipe actions synthesized by `src/rdpei.rs` (native MacBook Trackpad mapping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreeFingerAction {
+    MissionControl,
+    ShowDesktop,
+    /// 3-finger swipe left (natural): move right to next Desktop / Fullscreen Space.
+    SpaceNext,
+    /// 3-finger swipe right (natural): move left to previous Desktop / Fullscreen Space.
+    SpacePrev,
+}
+
+/// Stylus tip vs inverted eraser end for `kCGEventTabletProximity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenPointerType {
+    Pen,
+    Eraser,
+}
+
+/// Lifecycle phase of an Apple Pencil / tablet stylus contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PenPhase {
+    Hover,
+    Down,
+    Move,
+    Up,
+}
+
+/// Normalized stylus sample mapped into global macOS screen points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenEventSample {
+    pub gx: f64,
+    pub gy: f64,
+    pub phase: PenPhase,
+    pub barrel_button: bool,
+    pub pressure: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub rotation_deg: f64,
+}
+
+#[derive(Clone)]
+pub struct TouchBridge {
+    desktop_size: crate::capture::SharedDesktopSize,
+    click_signal: Option<crate::capture::ClickSignal>,
+    #[cfg(target_os = "macos")]
+    inner: std::sync::Arc<std::sync::Mutex<macos::Inner>>,
+}
+
+impl TouchBridge {
+    /// Map a session-pixel coordinate (`TouchContact.x/y` or `PenContact.x/y`)
+    /// into macOS global screen points `(gx, gy)`, honoring live auto-adopted
+    /// resolution, Retina 2x scaling, letterboxing, and multi-monitor layout.
+    pub fn map_point(&self, client_x: i32, client_y: i32) -> (f64, f64) {
+        let (dw, dh) = self.desktop_size.get();
+        let letterbox = self.desktop_size.letterbox();
+        let cx = client_x.clamp(0, i32::from(dw.saturating_sub(1))) as u16;
+        let cy = client_y.clamp(0, i32::from(dh.saturating_sub(1))) as u16;
+        #[cfg(target_os = "macos")]
+        {
+            lock_inner(&self.inner).map_session_point(cx, cy, dw, dh, letterbox)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            map_client_to_display(
+                cx,
+                cy,
+                dw,
+                dh,
+                f64::from(dw.max(1)),
+                f64::from(dh.max(1)),
+                letterbox,
+            )
+        }
+    }
+
+    pub fn click_at(&self, gx: f64, gy: f64, right_button: bool) {
+        if let Some(sig) = &self.click_signal {
+            sig.record_click();
+        }
+        #[cfg(target_os = "macos")]
+        macos::dispatch_touch_click(std::sync::Arc::clone(&self.inner), gx, gy, right_button);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, right_button, "touch click (stub)");
+    }
+
+    pub fn drag_begin(&self, gx: f64, gy: f64) {
+        if let Some(sig) = &self.click_signal {
+            sig.record_click();
+        }
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_drag_begin(gx, gy);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch drag begin (stub)");
+    }
+
+    pub fn drag_move(&self, gx: f64, gy: f64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_drag_move(gx, gy);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch drag move (stub)");
+    }
+
+    pub fn drag_end(&self, gx: f64, gy: f64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_drag_end(gx, gy);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch drag end (stub)");
+    }
+
+    pub fn pixel_scroll(
+        &self,
+        gx: f64,
+        gy: f64,
+        dx_px: i32,
+        dy_px: i32,
+        scroll_phase: i64,
+        momentum_phase: i64,
+    ) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_pixel_scroll(
+            gx,
+            gy,
+            dx_px,
+            dy_px,
+            scroll_phase,
+            momentum_phase,
+        );
+        #[cfg(not(target_os = "macos"))]
+        trace!(
+            gx,
+            gy,
+            dx_px,
+            dy_px,
+            scroll_phase,
+            momentum_phase,
+            "touch pixel scroll (stub)"
+        );
+    }
+
+    pub fn gesture_begin(&self, gx: f64, gy: f64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_gesture_boundary(gx, gy, true);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch gesture begin (stub)");
+    }
+
+    pub fn gesture_end(&self, gx: f64, gy: f64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_gesture_boundary(gx, gy, false);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch gesture end (stub)");
+    }
+
+    pub fn magnify(&self, gx: f64, gy: f64, magnification: f64, cg_phase: i64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_magnify(gx, gy, magnification, cg_phase);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, magnification, cg_phase, "touch magnify (stub)");
+    }
+
+    pub fn rotate(&self, gx: f64, gy: f64, degrees: f64, cg_phase: i64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_rotate(gx, gy, degrees, cg_phase);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, degrees, cg_phase, "touch rotate (stub)");
+    }
+
+    pub fn smart_magnify(&self, gx: f64, gy: f64) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).touch_smart_magnify(gx, gy);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, "touch smart magnify (stub)");
+    }
+
+    pub fn three_finger_action(&self, action: ThreeFingerAction) {
+        #[cfg(target_os = "macos")]
+        macos::dispatch_three_finger_action(std::sync::Arc::clone(&self.inner), action);
+        #[cfg(not(target_os = "macos"))]
+        trace!(?action, "touch three-finger action (stub)");
+    }
+
+    pub fn pen_proximity(&self, gx: f64, gy: f64, enter: bool, pointer_type: PenPointerType) {
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).pen_proximity(gx, gy, enter, pointer_type);
+        #[cfg(not(target_os = "macos"))]
+        trace!(gx, gy, enter, ?pointer_type, "pen proximity (stub)");
+    }
+
+    pub fn pen_event(&self, sample: PenEventSample) {
+        if matches!(sample.phase, PenPhase::Down) {
+            if let Some(sig) = &self.click_signal {
+                sig.record_click();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        lock_inner(&self.inner).pen_event(sample);
+        #[cfg(not(target_os = "macos"))]
+        trace!(?sample, "pen event (stub)");
+    }
 }
 
 impl MacInputHandler {
@@ -2463,6 +2677,10 @@ mod macos {
         }
 
         fn post_move(&mut self, sx: f64, sy: f64) {
+            self.post_move_sub(sx, sy, 0);
+        }
+
+        fn post_move_sub(&mut self, sx: f64, sy: f64, mouse_subtype: i64) {
             self.last_x = sx;
             self.last_y = sy;
             // A client move of the Mac cursor: never sent back as a Pointer
@@ -2490,19 +2708,19 @@ mod macos {
             else {
                 return;
             };
-            // Carry the held-modifier state onto the move/drag, just as the
-            // keyboard path does — so a Cmd/Shift/Alt+drag reads correctly
-            // (e.g. Shift-drag to extend a selection). Without this the event
-            // is delivered with empty modifierFlags regardless of what's held.
-            // During a left drag reuse the Ctrl→Cmd verdict LATCHED at
-            // button-down, so the whole gesture posts one consistent modifier
-            // set — and so this path, which fires hundreds of times a second,
-            // never evaluates the frontmost-app check itself.
+            if mouse_subtype != 0 {
+                // 7 = kCGMouseEventSubtype (3 = NX_SUBTYPE_MOUSE_TOUCH / NSEventSubtypeTouch on macOS 27).
+                ev.set_integer_value_field(7, mouse_subtype);
+            }
             ev.set_flags(self.mouse_flags(self.left_down && self.left_click_remapped));
             ev.post(CGEventTapLocation::HID);
         }
 
         fn button(&mut self, button: CGMouseButton, down: bool) {
+            self.button_with_slop(button, down, DOUBLE_CLICK_SLOP_PX);
+        }
+
+        fn button_with_slop(&mut self, button: CGMouseButton, down: bool, click_slop_px: f64) {
             let etype = match (button, down) {
                 (CGMouseButton::Left, true) => CGEventType::LeftMouseDown,
                 (CGMouseButton::Left, false) => CGEventType::LeftMouseUp,
@@ -2531,8 +2749,8 @@ mod macos {
                 let count = match *state_slot {
                     Some(prev)
                         if now.duration_since(prev.time) <= DOUBLE_CLICK_INTERVAL
-                            && (self.last_x - prev.x).abs() <= DOUBLE_CLICK_SLOP_PX
-                            && (self.last_y - prev.y).abs() <= DOUBLE_CLICK_SLOP_PX =>
+                            && (self.last_x - prev.x).abs() <= click_slop_px
+                            && (self.last_y - prev.y).abs() <= click_slop_px =>
                     {
                         prev.count + 1
                     }
@@ -2657,6 +2875,368 @@ mod macos {
             // hijack a system binding.
             ev.set_flags(self.mods.cg_flags());
             ev.post(CGEventTapLocation::HID);
+        }
+
+        pub fn map_session_point(
+            &mut self,
+            x: u16,
+            y: u16,
+            desktop_w: u16,
+            desktop_h: u16,
+            letterbox: bool,
+        ) -> (f64, f64) {
+            if let Some((gx, gy)) = self.multi_monitor_point(x, y) {
+                return (gx, gy);
+            }
+            let (ox, oy, sw, sh) = self.target_bounds();
+            let (mx, my) =
+                super::map_client_to_display(x, y, desktop_w, desktop_h, sw, sh, letterbox);
+            (ox + mx, oy + my)
+        }
+
+        pub fn touch_drag_begin(&mut self, gx: f64, gy: f64) {
+            mark_input_activity();
+            self.resync_modifiers_if_stale();
+            self.post_move(gx, gy);
+            if !self.left_down {
+                self.button_with_slop(CGMouseButton::Left, true, 11.0);
+            }
+        }
+
+        pub fn touch_drag_move(&mut self, gx: f64, gy: f64) {
+            mark_input_activity();
+            self.post_move(gx, gy);
+        }
+
+        pub fn touch_drag_end(&mut self, gx: f64, gy: f64) {
+            mark_input_activity();
+            self.post_move(gx, gy);
+            if self.left_down {
+                self.button_with_slop(CGMouseButton::Left, false, 11.0);
+            }
+        }
+
+        /// Synthesize a continuous trackpad-style pixel scroll event (`hasPreciseScrollingDeltas = true`)
+        /// with `CGScrollPhase` and `CGMomentumScrollPhase` so AppKit `NSScrollView`s, WebKit, Chrome,
+        /// and Electron apps exhibit smooth 1:1 tracking, rubber-banding, swipe-back/forward, and inertia.
+        pub fn touch_pixel_scroll(
+            &mut self,
+            gx: f64,
+            gy: f64,
+            dx_px: i32,
+            dy_px: i32,
+            scroll_phase: i64,
+            momentum_phase: i64,
+        ) {
+            mark_input_activity();
+            if scroll_phase == 1 && momentum_phase == 0 {
+                self.resync_modifiers_if_stale();
+                if !self.left_down && !self.right_down && !self.middle_down {
+                    self.post_move(gx, gy);
+                }
+            }
+            // During active `Changed` (2) or `MomentumContinue` (2), skip empty deltas;
+            // always post `Began` (1), `Ended` (4), `Cancelled` (8), and `MomentumEnd` (3)
+            // even at (0, 0) so AppKit releases elastic rubber-band overscroll cleanly.
+            let is_boundary = matches!(scroll_phase, 1 | 4 | 8) || matches!(momentum_phase, 1 | 3);
+            if dx_px == 0 && dy_px == 0 && !is_boundary {
+                return;
+            }
+            let flags = self.mods.cg_flags().bits();
+            unsafe {
+                let src = gesture_ffi::combined_source();
+                let ev = gesture_ffi::CGEventCreateScrollWheelEvent2(
+                    src,
+                    ScrollEventUnit::PIXEL,
+                    2,
+                    dy_px,
+                    dx_px,
+                    0,
+                );
+                if ev.is_null() {
+                    return;
+                }
+                gesture_ffi::CGEventSetLocation(ev, CGPoint::new(gx, gy));
+                // 88 = scrollWheelEventIsContinuous, 99 = scrollWheelEventScrollPhase,
+                // 123 = scrollWheelEventMomentumPhase (verified on macOS 26.6.2).
+                gesture_ffi::CGEventSetIntegerValueField(ev, 88, 1);
+                gesture_ffi::CGEventSetIntegerValueField(ev, 99, scroll_phase);
+                gesture_ffi::CGEventSetIntegerValueField(ev, 123, momentum_phase);
+                gesture_ffi::CGEventSetFlags(ev, flags);
+                gesture_ffi::CGEventPost(0, ev);
+                gesture_ffi::CFRelease(ev);
+            }
+        }
+
+        /// Bracket trackpad pinch/rotate streams with `NSEvent.EventType.beginGesture` (HIDType=61)
+        /// and `endGesture` (HIDType=62), positioning the cursor at the two-finger centroid first
+        /// so WindowServer routes the gesture to the exact window/view under the fingers.
+        pub fn touch_gesture_boundary(&mut self, gx: f64, gy: f64, begin: bool) {
+            mark_input_activity();
+            if begin {
+                self.resync_modifiers_if_stale();
+                if !self.left_down && !self.right_down && !self.middle_down {
+                    self.post_move(gx, gy);
+                }
+            }
+            let hid_type = if begin { 61 } else { 62 };
+            let phase = if begin { 1 } else { 4 };
+            self.post_raw_gesture(gx, gy, hid_type, phase, None);
+        }
+
+        /// Native macOS pinch-to-zoom (`NSEvent.EventType.magnify`, `kCGEventGesture=29`, `HIDType=8`).
+        pub fn touch_magnify(&mut self, gx: f64, gy: f64, magnification: f64, cg_phase: i64) {
+            mark_input_activity();
+            self.post_raw_gesture(gx, gy, 8, cg_phase, Some((113, magnification)));
+        }
+
+        /// Native macOS two-finger rotation (`NSEvent.EventType.rotate`, `kCGEventGesture=29`, `HIDType=5`).
+        pub fn touch_rotate(&mut self, gx: f64, gy: f64, degrees: f64, cg_phase: i64) {
+            mark_input_activity();
+            self.post_raw_gesture(gx, gy, 5, cg_phase, Some((114, degrees)));
+        }
+
+        /// Native macOS two-finger double-tap smart zoom (`NSEvent.EventType.smartMagnify`, `HIDType=22`).
+        pub fn touch_smart_magnify(&mut self, gx: f64, gy: f64) {
+            mark_input_activity();
+            self.resync_modifiers_if_stale();
+            if !self.left_down && !self.right_down && !self.middle_down {
+                self.post_move(gx, gy);
+            }
+            self.post_raw_gesture(gx, gy, 22, 1, None);
+            self.post_raw_gesture(gx, gy, 22, 4, None);
+        }
+
+        fn post_raw_gesture(
+            &self,
+            gx: f64,
+            gy: f64,
+            hid_type: i64,
+            cg_phase: i64,
+            double_field: Option<(u32, f64)>,
+        ) {
+            let flags = self.mods.cg_flags().bits();
+            unsafe {
+                let src = gesture_ffi::combined_source();
+                let ev = gesture_ffi::CGEventCreate(src);
+                if ev.is_null() {
+                    return;
+                }
+                // 29 = kCGEventGesture, 110 = gestureHIDType, 132 = gesturePhase.
+                gesture_ffi::CGEventSetType(ev, 29);
+                gesture_ffi::CGEventSetLocation(ev, CGPoint::new(gx, gy));
+                gesture_ffi::CGEventSetIntegerValueField(ev, 110, hid_type);
+                gesture_ffi::CGEventSetIntegerValueField(ev, 132, cg_phase);
+                if let Some((field, val)) = double_field {
+                    gesture_ffi::CGEventSetDoubleValueField(ev, field, val);
+                }
+                gesture_ffi::CGEventSetFlags(ev, flags);
+                gesture_ffi::CGEventPost(0, ev);
+                gesture_ffi::CFRelease(ev);
+            }
+        }
+
+        pub fn pen_proximity(
+            &mut self,
+            gx: f64,
+            gy: f64,
+            enter: bool,
+            pointer_type: super::PenPointerType,
+        ) {
+            mark_input_activity();
+            let Ok(ev) = CGEvent::new(self.source.clone()) else {
+                return;
+            };
+            ev.set_type(CGEventType::TabletProximity);
+            // 37 = tabletProximityEventPointerType (1 = Pen, 3 = Eraser),
+            // 38 = tabletProximityEventEnterProximity (1 = enter, 0 = leave).
+            let ptype = match pointer_type {
+                super::PenPointerType::Pen => 1,
+                super::PenPointerType::Eraser => 3,
+            };
+            ev.set_integer_value_field(37, ptype);
+            ev.set_integer_value_field(38, i64::from(enter));
+            ev.set_flags(self.mods.cg_flags());
+            if enter && !self.left_down && !self.right_down && !self.middle_down {
+                self.last_x = gx;
+                self.last_y = gy;
+                crate::cursor::moves::note_client_move((gx, gy));
+            }
+            ev.post(CGEventTapLocation::HID);
+        }
+
+        pub fn pen_event(&mut self, sample: super::PenEventSample) {
+            mark_input_activity();
+            if matches!(sample.phase, super::PenPhase::Down) {
+                self.resync_modifiers_if_stale();
+            }
+            self.last_x = sample.gx;
+            self.last_y = sample.gy;
+            crate::cursor::moves::note_client_move((sample.gx, sample.gy));
+
+            let (etype, button, is_down_edge) = match sample.phase {
+                super::PenPhase::Hover => (CGEventType::MouseMoved, CGMouseButton::Left, false),
+                super::PenPhase::Down => {
+                    if sample.barrel_button {
+                        self.right_down = true;
+                        (CGEventType::RightMouseDown, CGMouseButton::Right, true)
+                    } else {
+                        self.left_down = true;
+                        let verdict = self.click_remap_active();
+                        self.left_click_remapped = verdict;
+                        (CGEventType::LeftMouseDown, CGMouseButton::Left, true)
+                    }
+                }
+                super::PenPhase::Move => {
+                    if self.right_down {
+                        (CGEventType::RightMouseDragged, CGMouseButton::Right, false)
+                    } else if self.left_down {
+                        (CGEventType::LeftMouseDragged, CGMouseButton::Left, false)
+                    } else {
+                        (CGEventType::MouseMoved, CGMouseButton::Left, false)
+                    }
+                }
+                super::PenPhase::Up => {
+                    if self.right_down {
+                        self.right_down = false;
+                        (CGEventType::RightMouseUp, CGMouseButton::Right, false)
+                    } else {
+                        self.left_down = false;
+                        (CGEventType::LeftMouseUp, CGMouseButton::Left, false)
+                    }
+                }
+            };
+
+            let Ok(ev) = CGEvent::new_mouse_event(
+                self.source.clone(),
+                etype,
+                CGPoint::new(sample.gx, sample.gy),
+                button,
+            ) else {
+                return;
+            };
+
+            // Track click_count across consecutive stylus taps so double-tapping with Apple Pencil works.
+            if matches!(sample.phase, super::PenPhase::Down | super::PenPhase::Up) {
+                let state_slot = match button {
+                    CGMouseButton::Left => &mut self.click_left,
+                    CGMouseButton::Right => &mut self.click_right,
+                    CGMouseButton::Center => &mut self.click_middle,
+                };
+                let click_count = if is_down_edge {
+                    let now = Instant::now();
+                    let count = match *state_slot {
+                        Some(prev)
+                            if now.duration_since(prev.time) <= DOUBLE_CLICK_INTERVAL
+                                && (sample.gx - prev.x).abs() <= DOUBLE_CLICK_SLOP_PX * 2.0
+                                && (sample.gy - prev.y).abs() <= DOUBLE_CLICK_SLOP_PX * 2.0 =>
+                        {
+                            prev.count + 1
+                        }
+                        _ => 1,
+                    };
+                    *state_slot = Some(ClickState {
+                        time: now,
+                        x: sample.gx,
+                        y: sample.gy,
+                        count,
+                    });
+                    count
+                } else {
+                    state_slot.map(|s| s.count).unwrap_or(1)
+                };
+                ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
+            }
+
+            let remapped = match (button, sample.phase) {
+                (CGMouseButton::Left, super::PenPhase::Down | super::PenPhase::Move) => {
+                    self.left_click_remapped
+                }
+                (CGMouseButton::Left, super::PenPhase::Up) => {
+                    std::mem::take(&mut self.left_click_remapped)
+                }
+                _ => false,
+            };
+
+            let pressure = if matches!(sample.phase, super::PenPhase::Hover | super::PenPhase::Up) {
+                0.0
+            } else {
+                sample.pressure.clamp(0.0, 1.0)
+            };
+
+            // 7 = mouseEventSubtype (1 = kCGEventMouseSubtypeTabletPoint),
+            // 2 = mouseEventPressure (read by NSEvent.pressure on mouse events),
+            // 19 = tabletEventPointPressure, 20 = tabletEventTiltX,
+            // 21 = tabletEventTiltY, 22 = tabletEventRotation.
+            ev.set_integer_value_field(7, 1);
+            ev.set_double_value_field(EventField::MOUSE_EVENT_PRESSURE, pressure);
+            ev.set_double_value_field(19, pressure);
+            ev.set_double_value_field(20, sample.tilt_x.clamp(-1.0, 1.0));
+            ev.set_double_value_field(21, sample.tilt_y.clamp(-1.0, 1.0));
+            ev.set_double_value_field(22, sample.rotation_deg);
+            ev.set_flags(self.mouse_flags(remapped));
+            ev.post(CGEventTapLocation::HID);
+
+            if is_down_edge {
+                let activating_click = super::is_activating_click(
+                    matches!(button, CGMouseButton::Left),
+                    self.mods.has_cmd(),
+                    self.mods.has_ctrl(),
+                );
+                let remap_on = super::MAP_CTRL_TO_CMD.load(std::sync::atomic::Ordering::Relaxed);
+                if activating_click || remap_on {
+                    update_focus_from_click(sample.gx, sample.gy, activating_click);
+                }
+            }
+        }
+    }
+
+    mod gesture_ffi {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use core_graphics::geometry::CGPoint;
+        use std::ffi::c_void;
+        use std::sync::OnceLock;
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            pub fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+            pub fn CGEventCreate(source: *const c_void) -> *mut c_void;
+            pub fn CGEventCreateScrollWheelEvent2(
+                source: *const c_void,
+                units: u32,
+                wheel_count: u32,
+                wheel1: i32,
+                wheel2: i32,
+                wheel3: i32,
+            ) -> *mut c_void;
+            pub fn CGEventSetType(event: *mut c_void, event_type: u32);
+            pub fn CGEventSetLocation(event: *mut c_void, location: CGPoint);
+            pub fn CGEventSetFlags(event: *mut c_void, flags: u64);
+            pub fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+            pub fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
+            pub fn CGEventPost(tap: u32, event: *mut c_void);
+            pub fn CFRelease(cf: *const c_void);
+            fn CoreDockSendNotification(notification: *const c_void, unknown: *const c_void)
+                -> i32;
+        }
+
+        struct SendPtr(*const c_void);
+        unsafe impl Send for SendPtr {}
+        unsafe impl Sync for SendPtr {}
+
+        /// Cached `kCGEventSourceStateCombinedSessionState` (`0`) source for gesture/scroll synthesis.
+        pub fn combined_source() -> *const c_void {
+            static SRC: OnceLock<SendPtr> = OnceLock::new();
+            SRC.get_or_init(|| SendPtr(unsafe { CGEventSourceCreate(0) }))
+                .0
+        }
+
+        pub fn dock_notify(name: &'static str) {
+            let cf = CFString::from_static_string(name);
+            unsafe {
+                let _ = CoreDockSendNotification(cf.as_concrete_TypeRef().cast(), std::ptr::null());
+            }
         }
     }
 
@@ -3618,11 +4198,16 @@ mod macos {
         // window (e.g. Notes/Calendar/Mail with their window closed), reopen it so
         // it surfaces — both gated to commit so apps merely cycled *through* aren't
         // un-minimized or popped open. Un-minimize only when --unminimize-on-switch.
-        ax_make_frontmost(
+        let ax_err = ax_make_frontmost(
             cursor_pid,
             super::UNMINIMIZE_ON_SWITCH.load(std::sync::atomic::Ordering::Relaxed),
             true,
         );
+        if ax_err == AX_ERROR_SUCCESS {
+            *LAST_AX_ACTIVATED_PID
+                .lock()
+                .expect("last AX activated pid mutex poisoned") = Some(cursor_pid);
+        }
     }
 
     /// Cycle to the next (or previous) regular-policy running app and
@@ -4107,6 +4692,11 @@ mod macos {
         fn AXUIElementCreateApplication(pid: libc::pid_t) -> *mut std::ffi::c_void;
         fn AXUIElementCreateSystemWide() -> *mut std::ffi::c_void;
         fn AXUIElementGetPid(element: *mut std::ffi::c_void, pid: *mut libc::pid_t) -> i32;
+        fn _AXUIElementGetWindow(element: *mut std::ffi::c_void, wid: *mut u32) -> i32;
+        fn AXUIElementSetMessagingTimeout(
+            element: *mut std::ffi::c_void,
+            timeout_in_seconds: f32,
+        ) -> i32;
         fn AXUIElementCopyElementAtPosition(
             application: *mut std::ffi::c_void,
             x: f32,
@@ -5208,6 +5798,882 @@ mod macos {
                 "no Control bit left on the wire flags"
             );
         }
+    }
+
+    enum TouchAsyncJob {
+        Click {
+            inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+            gx: f64,
+            gy: f64,
+            right_button: bool,
+        },
+        ThreeFinger {
+            inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+            action: super::ThreeFingerAction,
+        },
+    }
+
+    fn touch_async_tx() -> &'static std::sync::mpsc::Sender<TouchAsyncJob> {
+        use std::sync::{mpsc, OnceLock};
+        static TX: OnceLock<mpsc::Sender<TouchAsyncJob>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<TouchAsyncJob>();
+            let _ = std::thread::Builder::new()
+                .name("touch-click-worker".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            TouchAsyncJob::Click {
+                                inner,
+                                gx,
+                                gy,
+                                right_button,
+                            } => run_paced_touch_click(&inner, gx, gy, right_button),
+                            TouchAsyncJob::ThreeFinger { inner, action } => {
+                                let target_display_id = {
+                                    let mut g = super::lock_inner(&inner);
+                                    mark_input_activity();
+                                    g.resync_modifiers_if_stale();
+                                    g.target_display_id
+                                };
+                                run_three_finger_action_unlocked(target_display_id, action);
+                            }
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
+    pub fn dispatch_touch_click(
+        inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+        gx: f64,
+        gy: f64,
+        right_button: bool,
+    ) {
+        let _ = touch_async_tx().send(TouchAsyncJob::Click {
+            inner,
+            gx,
+            gy,
+            right_button,
+        });
+    }
+
+    pub fn dispatch_three_finger_action(
+        inner: std::sync::Arc<std::sync::Mutex<Inner>>,
+        action: super::ThreeFingerAction,
+    ) {
+        let _ = touch_async_tx().send(TouchAsyncJob::ThreeFinger { inner, action });
+    }
+
+    fn run_paced_touch_click(
+        inner: &std::sync::Arc<std::sync::Mutex<Inner>>,
+        mut gx: f64,
+        mut gy: f64,
+        right_button: bool,
+    ) {
+        if !right_button {
+            (gx, gy) = snap_touch_tap_to_window_controls(gx, gy);
+        }
+        let btn = if right_button {
+            CGMouseButton::Right
+        } else {
+            CGMouseButton::Left
+        };
+        // 1) Move cursor over target first and pause 6ms so WindowServer delivers
+        //    `mouseEntered:` to `_NSThemeFrame` (arms traffic-light widgets even on
+        //    background windows).
+        {
+            let mut g = super::lock_inner(inner);
+            mark_input_activity();
+            g.resync_modifiers_if_stale();
+            g.post_move(gx, gy);
+        }
+        std::thread::sleep(Duration::from_millis(6));
+
+        // 2) Press button (11 pt touch double-click slop) and hold 16ms (one 60Hz frame)
+        //    so AppKit's `_NSThemeCloseWidget` / `_NSThemeZoomWidget` modal tracking loop
+        //    reliably sees `LeftMouseUp` inside its tracking turn and flashes pressed state.
+        {
+            let mut g = super::lock_inner(inner);
+            if g.left_down || g.right_down {
+                return;
+            }
+            g.post_move(gx, gy);
+            g.button_with_slop(btn, true, 11.0);
+        }
+        std::thread::sleep(Duration::from_millis(16));
+
+        // 3) Release button.
+        {
+            let mut g = super::lock_inner(inner);
+            g.button_with_slop(btn, false, 11.0);
+        }
+    }
+
+    /// Read `(AXPosition, AXSize)` center of an AX element in global top-left screen points.
+    unsafe fn ax_element_center(el: *mut std::ffi::c_void) -> Option<(f64, f64)> {
+        use core_foundation::base::{CFTypeRef, TCFType};
+        use core_foundation::string::CFString;
+        const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+        const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+
+        let read_pair = |attr_name: &'static str, tag: u32| -> Option<(f64, f64)> {
+            let attr = CFString::from_static_string(attr_name);
+            let mut v: CFTypeRef = std::ptr::null();
+            if AXUIElementCopyAttributeValue(el, attr.as_concrete_TypeRef().cast(), &mut v)
+                != AX_ERROR_SUCCESS
+                || v.is_null()
+            {
+                return None;
+            }
+            let mut pair = [0f64; 2];
+            let ok = AXValueGetValue(v, tag, pair.as_mut_ptr().cast());
+            CFRelease(v.cast());
+            (ok != 0).then_some((pair[0], pair[1]))
+        };
+
+        let (px, py) = read_pair("AXPosition", K_AX_VALUE_CGPOINT_TYPE)?;
+        let (sw, sh) = read_pair("AXSize", K_AX_VALUE_CGSIZE_TYPE)?;
+        if sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        Some((px + sw * 0.5, py + sh * 0.5))
+    }
+
+    /// Expand the effective touch hit-area of tiny 14×14 pt macOS window traffic-light
+    /// buttons (`AXCloseButton`, `AXMinimizeButton`, `AXFullScreenButton`, `AXZoomButton`)
+    /// using iPadOS-style Voronoi magnetism, scoped strictly to the top-left corner of
+    /// the window under `(gx, gy)`.
+    fn snap_touch_tap_to_window_controls(gx: f64, gy: f64) -> (f64, f64) {
+        unsafe {
+            use core_foundation::base::{CFTypeRef, TCFType};
+            use core_foundation::string::CFString;
+            use std::ffi::c_void;
+
+            let systemwide = AXUIElementCreateSystemWide();
+            if systemwide.is_null() {
+                return (gx, gy);
+            }
+            let mut el: *mut c_void = std::ptr::null_mut();
+            let err = AXUIElementCopyElementAtPosition(systemwide, gx as f32, gy as f32, &mut el);
+            CFRelease(systemwide.cast());
+            if err != AX_ERROR_SUCCESS || el.is_null() {
+                return (gx, gy);
+            }
+            // Bound AX IPC to 25ms on this element only (never on systemwide).
+            let _ = AXUIElementSetMessagingTimeout(el, 0.025);
+
+            // Direct hit on one of the traffic-light buttons: snap to its exact center
+            // so grazing the outer 1pt rim never slips off during press.
+            let subrole = ax_string_attr(el, "AXSubrole");
+            if matches!(
+                subrole.as_deref(),
+                Some("AXCloseButton" | "AXMinimizeButton" | "AXFullScreenButton" | "AXZoomButton")
+            ) {
+                let center = ax_element_center(el);
+                CFRelease(el.cast());
+                return center.unwrap_or((gx, gy));
+            }
+
+            let role = ax_string_attr(el, "AXRole");
+            // Never hijack taps that already landed on an interactive content control
+            // (other buttons, text fields, tabs, menus, checkboxes, etc.).
+            if !matches!(
+                role.as_deref(),
+                Some("AXWindow" | "AXToolbar" | "AXGroup" | "AXSplitGroup" | "AXUnknown") | None
+            ) {
+                CFRelease(el.cast());
+                return (gx, gy);
+            }
+
+            let (win_el, release_win) = if role.as_deref() == Some("AXWindow") {
+                (el, false)
+            } else if let Some(w) = ax_copy_attr(el, "AXWindow") {
+                (w as *mut c_void, true)
+            } else {
+                CFRelease(el.cast());
+                return (gx, gy);
+            };
+            let _ = AXUIElementSetMessagingTimeout(win_el, 0.025);
+
+            let pos_attr = CFString::from_static_string("AXPosition");
+            let mut pos_val: CFTypeRef = std::ptr::null();
+            let mut win_origin = None;
+            if AXUIElementCopyAttributeValue(
+                win_el,
+                pos_attr.as_concrete_TypeRef().cast(),
+                &mut pos_val,
+            ) == AX_ERROR_SUCCESS
+                && !pos_val.is_null()
+            {
+                let mut pair = [0f64; 2];
+                if AXValueGetValue(pos_val, 1, pair.as_mut_ptr().cast()) != 0 {
+                    win_origin = Some((pair[0], pair[1]));
+                }
+                CFRelease(pos_val.cast());
+            }
+
+            let mut snapped = (gx, gy);
+            if let Some((wx, wy)) = win_origin {
+                // Fast geometric guard: only query traffic-light buttons when the tap landed
+                // in the top-left 100×58 pt corner of this window.
+                if gx >= wx - 8.0 && gx <= wx + 100.0 && gy >= wy - 8.0 && gy <= wy + 58.0 {
+                    let mut centers = Vec::with_capacity(4);
+                    for attr in [
+                        "AXCloseButton",
+                        "AXMinimizeButton",
+                        "AXFullScreenButton",
+                        "AXZoomButton",
+                    ] {
+                        if let Some(btn_ref) = ax_copy_attr(win_el, attr) {
+                            let btn_ptr = btn_ref as *mut c_void;
+                            let _ = AXUIElementSetMessagingTimeout(btn_ptr, 0.025);
+                            if let Some(c) = ax_element_center(btn_ptr) {
+                                if !centers
+                                    .iter()
+                                    .any(|&(ex, ey): &(f64, f64)| (ex - c.0).hypot(ey - c.1) < 1.0)
+                                {
+                                    centers.push(c);
+                                }
+                            }
+                            CFRelease(btn_ref.cast());
+                        }
+                    }
+                    if let Some((cx, cy)) = super::nearest_traffic_light_center(gx, gy, &centers) {
+                        debug!(
+                            raw_x = gx,
+                            raw_y = gy,
+                            snap_x = cx,
+                            snap_y = cy,
+                            "snapped touch tap onto traffic-light button center"
+                        );
+                        snapped = (cx, cy);
+                    }
+                }
+            }
+
+            if release_win {
+                CFRelease(win_el.cast());
+            }
+            CFRelease(el.cast());
+            snapped
+        }
+    }
+
+    fn run_three_finger_action_unlocked(
+        target_display_id: Option<u32>,
+        action: super::ThreeFingerAction,
+    ) {
+        match action {
+            super::ThreeFingerAction::MissionControl => {
+                gesture_ffi::dock_notify("com.apple.expose.awake");
+            }
+            super::ThreeFingerAction::ShowDesktop => {
+                if matches!(
+                    std::env::var("MACRDP_THREE_FINGER_DOWN").as_deref(),
+                    Ok("app_expose") | Ok("expose")
+                ) {
+                    gesture_ffi::dock_notify("com.apple.expose.front.awake");
+                } else {
+                    gesture_ffi::dock_notify("com.apple.showdesktop.awake");
+                }
+            }
+            super::ThreeFingerAction::SpaceNext => {
+                switch_display_space(target_display_id, 1);
+            }
+            super::ThreeFingerAction::SpacePrev => {
+                switch_display_space(target_display_id, -1);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct ManagedSpaceEntry {
+        space_id: u64,
+        space_type: i64,
+        owner_pid: Option<i32>,
+        fs_wid: Option<u32>,
+    }
+
+    struct SkyLightSyms {
+        main_conn: unsafe extern "C" fn() -> i32,
+        copy_display_spaces: unsafe extern "C" fn(i32) -> *const std::ffi::c_void,
+        copy_spaces_for_windows:
+            unsafe extern "C" fn(i32, i32, *const std::ffi::c_void) -> *const std::ffi::c_void,
+    }
+
+    fn skylight_syms() -> Option<&'static SkyLightSyms> {
+        use std::sync::OnceLock;
+        static SYMS: OnceLock<Option<SkyLightSyms>> = OnceLock::new();
+        SYMS.get_or_init(|| unsafe {
+            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+            let h = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
+            if h.is_null() {
+                return None;
+            }
+            let p_conn = libc::dlsym(h, c"SLSMainConnectionID".as_ptr());
+            let p_disp = libc::dlsym(h, c"SLSCopyManagedDisplaySpaces".as_ptr());
+            let p_wins = libc::dlsym(h, c"SLSCopySpacesForWindows".as_ptr());
+            if p_conn.is_null() || p_disp.is_null() || p_wins.is_null() {
+                return None;
+            }
+            Some(SkyLightSyms {
+                main_conn: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn() -> i32,
+                >(p_conn),
+                copy_display_spaces: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(i32) -> *const std::ffi::c_void,
+                >(p_disp),
+                copy_spaces_for_windows: std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(
+                        i32,
+                        i32,
+                        *const std::ffi::c_void,
+                    ) -> *const std::ffi::c_void,
+                >(p_wins),
+            })
+        })
+        .as_ref()
+    }
+
+    /// Track recent Space transition target so two quick 3-finger swipes in a row
+    /// (`0 -> 1 -> 2` while Dock's ~350ms sliding animation is still mid-flight)
+    /// step cleanly from `1 -> 2` instead of re-reading stale `Current Space = 0`.
+    static LAST_SPACE_SWITCH: std::sync::Mutex<Option<(Instant, u64)>> =
+        std::sync::Mutex::new(None);
+
+    /// Switch the target display's active macOS Space left (`delta = -1`) or right
+    /// (`delta = +1`) in exact Mission Control strip order (Desktops + Fullscreen apps),
+    /// matching native MacBook Magic Trackpad 3-finger horizontal swipe behavior.
+    fn switch_display_space(target_display_id: Option<u32>, delta: isize) {
+        use core_foundation::base::TCFType;
+        use core_foundation::string::CFString;
+        use std::ffi::c_void;
+
+        #[link(name = "ColorSync", kind = "framework")]
+        extern "C" {
+            fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
+        }
+        extern "C" {
+            fn CFGetTypeID(cf: *const c_void) -> usize;
+            fn CFDictionaryGetTypeID() -> usize;
+            fn CFArrayGetTypeID() -> usize;
+            fn CFNumberGetTypeID() -> usize;
+            fn CFUUIDCreateString(allocator: *const c_void, uuid: *const c_void) -> *const c_void;
+            fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFNumberGetValue(
+                number: *const c_void,
+                the_type: i32,
+                value_ptr: *mut c_void,
+            ) -> bool;
+            fn CFNumberCreate(
+                allocator: *const c_void,
+                the_type: i32,
+                value_ptr: *const c_void,
+            ) -> *const c_void;
+            fn CFArrayCreate(
+                allocator: *const c_void,
+                values: *const *const c_void,
+                num_values: isize,
+                callbacks: *const c_void,
+            ) -> *const c_void;
+            fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+            static kCFTypeArrayCallBacks: c_void;
+        }
+        const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+        const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+
+        unsafe fn cf_dict_get(dict: *const c_void, key: &'static str) -> *const c_void {
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                return std::ptr::null();
+            }
+            let k = CFString::from_static_string(key);
+            CFDictionaryGetValue(dict, k.as_concrete_TypeRef().cast())
+        }
+
+        unsafe fn cf_array_len(arr: *const c_void) -> isize {
+            if arr.is_null() || CFGetTypeID(arr) != CFArrayGetTypeID() {
+                return 0;
+            }
+            CFArrayGetCount(arr)
+        }
+
+        unsafe fn cf_num_i64(val: *const c_void) -> Option<i64> {
+            if val.is_null() {
+                return None;
+            }
+            let tid = CFGetTypeID(val);
+            if tid == CFNumberGetTypeID() {
+                let mut out: i64 = 0;
+                return CFNumberGetValue(
+                    val,
+                    K_CF_NUMBER_SINT64_TYPE,
+                    (&mut out as *mut i64).cast(),
+                )
+                .then_some(out);
+            }
+            // SkyLight fullscreen spaces with helper processes (e.g. Safari WebKit GPU/Networking)
+            // report `"pid"` as a `CFArray` of `CFNumber`s rather than a scalar `CFNumber` —
+            // calling `CFNumberGetValue` directly on an `__NSCFArray` throws an ObjC exception!
+            if tid == CFArrayGetTypeID() && CFArrayGetCount(val) > 0 {
+                let first = CFArrayGetValueAtIndex(val, 0);
+                if !first.is_null() && CFGetTypeID(first) == CFNumberGetTypeID() {
+                    let mut out: i64 = 0;
+                    return CFNumberGetValue(
+                        first,
+                        K_CF_NUMBER_SINT64_TYPE,
+                        (&mut out as *mut i64).cast(),
+                    )
+                    .then_some(out);
+                }
+            }
+            None
+        }
+
+        unsafe fn cf_str_string(val: *const c_void) -> Option<String> {
+            if val.is_null() {
+                return None;
+            }
+            let cf = core_foundation::base::CFType::wrap_under_get_rule(val);
+            cf.downcast::<CFString>().map(|s| s.to_string())
+        }
+
+        let Some(sls) = skylight_syms() else {
+            warn!("SkyLight symbols unavailable; cannot switch Space");
+            return;
+        };
+
+        unsafe {
+            let cid = (sls.main_conn)();
+            let did = target_display_id
+                .map(crate::virtual_display::current_id)
+                .unwrap_or_else(|| CGDisplay::main().id);
+
+            let want_uuid = {
+                let u = CGDisplayCreateUUIDFromDisplayID(did);
+                if u.is_null() {
+                    None
+                } else {
+                    let s = CFUUIDCreateString(std::ptr::null(), u);
+                    CFRelease(u);
+                    if s.is_null() {
+                        None
+                    } else {
+                        let txt = CFString::wrap_under_create_rule(s.cast()).to_string();
+                        Some(txt)
+                    }
+                }
+            };
+
+            let disp_arr = (sls.copy_display_spaces)(cid);
+            if disp_arr.is_null() {
+                return;
+            }
+            let disp_count = cf_array_len(disp_arr);
+            if disp_count <= 0 {
+                CFRelease(disp_arr);
+                return;
+            }
+
+            let mut chosen_disp: *const c_void = CFArrayGetValueAtIndex(disp_arr, 0);
+            if let Some(ref want) = want_uuid {
+                for i in 0..disp_count {
+                    let d = CFArrayGetValueAtIndex(disp_arr, i);
+                    if let Some(id_str) = cf_str_string(cf_dict_get(d, "Display Identifier")) {
+                        if id_str.eq_ignore_ascii_case(want) {
+                            chosen_disp = d;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let cur_dict = cf_dict_get(chosen_disp, "Current Space");
+            let reported_cur_id = cf_num_i64(cf_dict_get(cur_dict, "id64")).unwrap_or(0) as u64;
+
+            let spaces_arr = cf_dict_get(chosen_disp, "Spaces");
+            let mut entries: Vec<ManagedSpaceEntry> = Vec::new();
+            let n = cf_array_len(spaces_arr);
+            for i in 0..n {
+                let sp = CFArrayGetValueAtIndex(spaces_arr, i);
+                let Some(sid) = cf_num_i64(cf_dict_get(sp, "id64")) else {
+                    continue;
+                };
+                let stype = cf_num_i64(cf_dict_get(sp, "type")).unwrap_or(0);
+                // Extract fullscreen owner pid / window id (prefer TileSpaces[0] first, then top-level).
+                let mut owner_pid = None;
+                let mut fs_wid = None;
+                let tlm = cf_dict_get(sp, "TileLayoutManager");
+                if !tlm.is_null() {
+                    let ts = cf_dict_get(tlm, "TileSpaces");
+                    if cf_array_len(ts) > 0 {
+                        let first = CFArrayGetValueAtIndex(ts, 0);
+                        owner_pid = cf_num_i64(cf_dict_get(first, "pid")).map(|v| v as i32);
+                        fs_wid = cf_num_i64(cf_dict_get(first, "TileWindowID"))
+                            .filter(|&v| v > 0)
+                            .map(|v| v as u32);
+                    }
+                }
+                if owner_pid.is_none() {
+                    owner_pid = cf_num_i64(cf_dict_get(sp, "pid")).map(|v| v as i32);
+                }
+                if fs_wid.is_none() {
+                    fs_wid = cf_num_i64(cf_dict_get(sp, "fs_wid"))
+                        .filter(|&v| v > 0)
+                        .map(|v| v as u32);
+                }
+                entries.push(ManagedSpaceEntry {
+                    space_id: sid as u64,
+                    space_type: stype,
+                    owner_pid,
+                    fs_wid,
+                });
+            }
+            CFRelease(disp_arr);
+
+            // `delta == 0` is used by unit tests to verify live SkyLight parsing without switching Spaces.
+            if delta == 0 {
+                return;
+            }
+
+            if entries.len() < 2 {
+                debug!(
+                    len = entries.len(),
+                    "switch_display_space: fewer than 2 spaces"
+                );
+                return;
+            }
+
+            let effective_cur_id = LAST_SPACE_SWITCH
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .filter(|(at, sid)| {
+                    at.elapsed() < Duration::from_millis(550)
+                        && entries.iter().any(|e| e.space_id == *sid)
+                })
+                .map(|(_, sid)| sid)
+                .unwrap_or(reported_cur_id);
+
+            let cur_idx = entries
+                .iter()
+                .position(|e| e.space_id == effective_cur_id)
+                .or_else(|| entries.iter().position(|e| e.space_id == reported_cur_id))
+                .unwrap_or(0);
+
+            let Some(next_idx) = super::step_space_index(cur_idx, entries.len(), delta) else {
+                debug!(
+                    cur_idx,
+                    total = entries.len(),
+                    delta,
+                    "switch_display_space: already at edge Space"
+                );
+                return;
+            };
+            let target = &entries[next_idx];
+            if let Ok(mut g) = LAST_SPACE_SWITCH.lock() {
+                *g = Some((Instant::now(), target.space_id));
+            }
+
+            // Locate the frontmost layer-0 regular-app window residing on `target.space_id`.
+            let mut resolved: Option<(libc::pid_t, Option<u32>)> = None;
+            // kCGWindowListOptionAll (1) | kCGWindowListExcludeDesktopElements (16) = 17.
+            let win_list = CGWindowListCopyWindowInfo(17, 0);
+            if !win_list.is_null() {
+                let wn = cf_array_len(win_list);
+                for i in 0..wn {
+                    let wdict = CFArrayGetValueAtIndex(win_list, i);
+                    let layer = cf_num_i64(cf_dict_get(wdict, "kCGWindowLayer")).unwrap_or(-1);
+                    if layer != 0 {
+                        continue;
+                    }
+                    let Some(wid_i64) = cf_num_i64(cf_dict_get(wdict, "kCGWindowNumber")) else {
+                        continue;
+                    };
+                    let Some(pid_i64) = cf_num_i64(cf_dict_get(wdict, "kCGWindowOwnerPID")) else {
+                        continue;
+                    };
+                    let wid_i32 = wid_i64 as i32;
+                    let pid = pid_i64 as libc::pid_t;
+
+                    let num = CFNumberCreate(
+                        std::ptr::null(),
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&wid_i32 as *const i32).cast(),
+                    );
+                    if num.is_null() {
+                        continue;
+                    }
+                    let one = [num];
+                    let req_arr =
+                        CFArrayCreate(std::ptr::null(), one.as_ptr(), 1, &kCFTypeArrayCallBacks);
+                    CFRelease(num);
+                    if req_arr.is_null() {
+                        continue;
+                    }
+                    let sp_arr = (sls.copy_spaces_for_windows)(cid, 0x7, req_arr);
+                    CFRelease(req_arr);
+                    let mut on_target = false;
+                    if !sp_arr.is_null() {
+                        let sn = cf_array_len(sp_arr);
+                        for j in 0..sn {
+                            if cf_num_i64(CFArrayGetValueAtIndex(sp_arr, j))
+                                == Some(target.space_id as i64)
+                            {
+                                on_target = true;
+                                break;
+                            }
+                        }
+                        CFRelease(sp_arr);
+                    }
+                    if !on_target {
+                        continue;
+                    }
+                    let is_regular =
+                        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                            .is_some_and(|a| {
+                                a.activationPolicy() == NSApplicationActivationPolicy::Regular
+                            });
+                    if is_regular {
+                        resolved = Some((pid, Some(wid_i64 as u32)));
+                        break;
+                    }
+                }
+                CFRelease(win_list);
+            }
+
+            if resolved.is_none() {
+                if let Some(pid) = target.owner_pid {
+                    resolved = Some((pid, target.fs_wid));
+                } else if target.space_type == 0 {
+                    // Empty Desktop space with zero open windows: activating Finder slides
+                    // out of Fullscreen straight onto the Desktop space.
+                    if let Some(fpid) = pid_for_bundle("com.apple.finder") {
+                        resolved = Some((fpid, None));
+                    }
+                }
+            }
+
+            if let Some((pid, target_wid)) = resolved {
+                tracing::info!(
+                    from_space = effective_cur_id,
+                    to_space = target.space_id,
+                    to_idx = next_idx,
+                    total_spaces = entries.len(),
+                    pid,
+                    ?target_wid,
+                    "3-finger swipe switching macOS Space"
+                );
+                ax_activate_window_on_space(pid, target_wid);
+            }
+        }
+    }
+
+    fn ax_activate_window_on_space(pid: libc::pid_t, target_wid: Option<u32>) {
+        use core_foundation::base::{CFTypeRef, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::string::CFString;
+        use std::ffi::c_void;
+        use std::ptr;
+
+        unsafe {
+            let mut bundle_id: Option<String> = None;
+            if let Some(running) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            {
+                if running.isHidden() {
+                    running.unhide();
+                }
+                bundle_id = running.bundleIdentifier().map(|s| s.to_string());
+            }
+
+            let app_ref = AXUIElementCreateApplication(pid);
+            if app_ref.is_null() {
+                return;
+            }
+            let _ = AXUIElementSetMessagingTimeout(app_ref, 0.25);
+
+            let true_val = CFBoolean::true_value();
+            let front_attr = CFString::from_static_string("AXFrontmost");
+            let main_attr = CFString::from_static_string("AXMain");
+            let focus_attr = CFString::from_static_string("AXFocused");
+            let raise_act = CFString::from_static_string("AXRaise");
+
+            let mut matched_specific = false;
+            if let Some(want_wid) = target_wid {
+                let wins_attr = CFString::from_static_string("AXWindows");
+                let mut arr: CFTypeRef = ptr::null();
+                if AXUIElementCopyAttributeValue(
+                    app_ref,
+                    wins_attr.as_concrete_TypeRef().cast(),
+                    &mut arr,
+                ) == AX_ERROR_SUCCESS
+                    && !arr.is_null()
+                {
+                    let n = CFArrayGetCount(arr.cast());
+                    for i in 0..n {
+                        let w = CFArrayGetValueAtIndex(arr.cast(), i) as *mut c_void;
+                        if w.is_null() {
+                            continue;
+                        }
+                        let mut wid: u32 = 0;
+                        if _AXUIElementGetWindow(w, &mut wid) == AX_ERROR_SUCCESS && wid == want_wid
+                        {
+                            let _ = AXUIElementSetMessagingTimeout(w, 0.25);
+                            AXUIElementPerformAction(w, raise_act.as_concrete_TypeRef().cast());
+                            AXUIElementSetAttributeValue(
+                                w,
+                                main_attr.as_concrete_TypeRef().cast(),
+                                true_val.as_CFTypeRef() as CFTypeRef,
+                            );
+                            AXUIElementSetAttributeValue(
+                                w,
+                                focus_attr.as_concrete_TypeRef().cast(),
+                                true_val.as_CFTypeRef() as CFTypeRef,
+                            );
+                            matched_specific = true;
+                            break;
+                        }
+                    }
+                    CFRelease(arr.cast());
+                }
+            }
+
+            AXUIElementSetAttributeValue(
+                app_ref,
+                front_attr.as_concrete_TypeRef().cast(),
+                true_val.as_CFTypeRef() as CFTypeRef,
+            );
+            CFRelease(app_ref.cast());
+
+            if !matched_specific {
+                let _ = ax_make_frontmost(pid, false, false);
+            }
+
+            *LAST_AX_ACTIVATED_PID
+                .lock()
+                .expect("last AX activated pid mutex poisoned") = Some(pid);
+            if let Some(b) = bundle_id.filter(|b| !b.is_empty()) {
+                promote_bundle_to_front(&b);
+                if let Ok(mut g) = SWITCHER_FRONT.lock() {
+                    *g = Some(b.clone());
+                }
+                if let Ok(mut g) = LAST_FOCUS_BUNDLE.lock() {
+                    *g = Some(b);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_display_spaces_for_test() {
+        switch_display_space(None, 0);
+        switch_display_space(Some(1), 0);
+    }
+}
+
+/// Pure Space-strip index stepper: moves left (`delta < 0`) or right (`delta > 0`)
+/// and clamps at `[0, len)` without wrapping, matching macOS Trackpad Space switching.
+pub(crate) fn step_space_index(cur_idx: usize, len: usize, delta: isize) -> Option<usize> {
+    if len < 2 || delta == 0 {
+        return None;
+    }
+    let cur = cur_idx.min(len - 1) as isize;
+    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+    (next != cur as usize).then_some(next)
+}
+
+/// Pure Voronoi magnetism helper for macOS 14×14 pt window traffic-light buttons
+/// (typically spaced 23 pt apart horizontally at x = +16, +39, +62, midpoint = 11.5 pt).
+/// Snaps `(gx, gy)` to the nearest button center when within ±12.5 pt horizontally
+/// and ±16.0 pt vertically (~4.5× larger touch area with zero neighbor overlap).
+pub(crate) fn nearest_traffic_light_center(
+    gx: f64,
+    gy: f64,
+    centers: &[(f64, f64)],
+) -> Option<(f64, f64)> {
+    centers
+        .iter()
+        .copied()
+        .min_by(|&(ax, ay), &(bx, by)| {
+            let da = (gx - ax).hypot(gy - ay);
+            let db = (gx - bx).hypot(gy - by);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|&(cx, cy)| (gx - cx).abs() <= 12.5 && (gy - cy).abs() <= 16.0)
+}
+
+#[cfg(test)]
+mod traffic_light_snap_tests {
+    use super::nearest_traffic_light_center;
+
+    #[test]
+    fn voronoi_magnetism_expands_14pt_buttons_and_splits_gaps_cleanly() {
+        // Real macOS 27 traffic-light centers for a window at (200, 100):
+        let red = (216.0, 116.0);
+        let yellow = (239.0, 116.0);
+        let green = (262.0, 116.0);
+        let centers = [red, yellow, green];
+
+        // Grazing 6pt above or 10pt below Red snaps to Red center:
+        assert_eq!(
+            nearest_traffic_light_center(215.0, 106.0, &centers),
+            Some(red)
+        );
+        assert_eq!(
+            nearest_traffic_light_center(218.0, 128.0, &centers),
+            Some(red)
+        );
+
+        // Gap between Red (216) and Yellow (239): midpoint is 227.5!
+        assert_eq!(
+            nearest_traffic_light_center(226.0, 116.0, &centers),
+            Some(red)
+        );
+        assert_eq!(
+            nearest_traffic_light_center(229.0, 116.0, &centers),
+            Some(yellow)
+        );
+
+        // Gap between Yellow (239) and Green (262): midpoint is 250.5!
+        assert_eq!(
+            nearest_traffic_light_center(249.0, 118.0, &centers),
+            Some(yellow)
+        );
+        assert_eq!(
+            nearest_traffic_light_center(252.0, 118.0, &centers),
+            Some(green)
+        );
+
+        // Tapping normal titlebar to the right of Green (e.g. x=290) is NOT hijacked:
+        assert_eq!(nearest_traffic_light_center(290.0, 116.0, &centers), None);
+        // Tapping content area below titlebar (y=140) is NOT hijacked:
+        assert_eq!(nearest_traffic_light_center(216.0, 140.0, &centers), None);
+    }
+
+    #[test]
+    fn space_index_stepping_clamps_at_edges_like_macos_trackpad() {
+        use super::step_space_index;
+        // 4 spaces: [0, 1, 2, 3]
+        assert_eq!(step_space_index(0, 4, -1), None); // leftmost edge doesn't wrap
+        assert_eq!(step_space_index(0, 4, 1), Some(1));
+        assert_eq!(step_space_index(1, 4, 1), Some(2));
+        assert_eq!(step_space_index(2, 4, 1), Some(3));
+        assert_eq!(step_space_index(3, 4, 1), None); // rightmost edge doesn't wrap
+        assert_eq!(step_space_index(3, 4, -1), Some(2));
+        assert_eq!(step_space_index(0, 1, 1), None); // single space is a no-op
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_skylight_spaces_parse_array_pids_without_crashing() {
+        // Exercises `SLSCopyManagedDisplaySpaces` against the live WindowServer (including
+        // Safari fullscreen spaces whose `"pid"` is an `__NSCFArray` rather than `CFNumber`).
+        super::macos::probe_display_spaces_for_test();
     }
 }
 

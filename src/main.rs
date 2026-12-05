@@ -43,7 +43,9 @@ mod main_display;
 mod monitor_layout;
 mod multi_monitor;
 mod multitransport;
+mod progressive_egfx;
 mod rdpdr;
+mod rdpei;
 mod reaper;
 mod refine;
 #[cfg(target_os = "macos")]
@@ -3106,6 +3108,10 @@ fn args_from_config(path: &Path) -> Result<Args> {
         // --multi-monitor: the most monitors a mid-session layout may have
         // (CaptureDisplay::monitor_count).
         ("MULTI_MONITOR_MAX", "MACRDP_MULTI_MONITOR_MAX"),
+        // MS-RDPEI multi-touch + Apple Pencil redirection (on by default).
+        ("ENABLE_TOUCH", "MACRDP_ENABLE_TOUCH"),
+        ("TOUCH_SINGLE_FINGER", "MACRDP_TOUCH_SINGLE_FINGER"),
+        ("TWO_FINGER_SMART_ZOOM", "MACRDP_TWO_FINGER_SMART_ZOOM"),
     ] {
         if let Some(val) = cfg.get(cfg_key) {
             if !val.is_empty() {
@@ -4271,6 +4277,18 @@ async fn async_main() -> Result<()> {
     )?
     .with_active_monitors(active_monitors.clone());
     let release_handle = input_handler.release_handle();
+    let rdpei_factory: Option<Box<dyn ironrdp_server::RdpeiServerFactory>> =
+        if rdpei::rdpei_enabled_from_env() {
+            let fac = rdpei::MacRdpeiFactory::new(input_handler.touch_bridge());
+            info!(
+                single_finger = ?fac.single_finger_mode(),
+                "MS-RDPEI multi-touch + Apple Pencil redirection enabled (V300 + multipen)"
+            );
+            Some(Box::new(fac))
+        } else {
+            info!("MS-RDPEI multi-touch redirection disabled (MACRDP_ENABLE_TOUCH=0)");
+            None
+        };
     let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
         #[cfg(target_os = "macos")]
         {
@@ -4386,6 +4404,14 @@ async fn async_main() -> Result<()> {
             session_layout.clone(),
         )));
     }
+    // Preserve accept-time kernel TCP RTT (`tcpi_srtt`) across `RdpServer::serve`:
+    // `LowLatencyTcpSource` samples `TCP_CONNECTION_INFO` on accept, and this
+    // hook restores it into `link_rtt_ms` right as authentication completes.
+    let accept_rtt_ms = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    hooks.push(Box::new(AcceptRttHook {
+        sampled: Arc::clone(&accept_rtt_ms),
+        target: Arc::clone(&link_rtt_ms),
+    }));
     // With --stats-endpoint, clear the per-session stats when a connection ends.
     if let Some(stats) = stats::global() {
         hooks.push(Box::new(conn_hooks::StatsHook(Arc::clone(stats))));
@@ -4456,6 +4482,7 @@ async fn async_main() -> Result<()> {
         .with_urbdrc_factory(usb_factory)
         .with_camera_factory(camera_factory)
         .with_audin_factory(audin_factory)
+        .with_rdpei_factory(rdpei_factory)
         .with_bitmap_codecs(bitmap_codecs())
         .with_gfx_factory(gfx_factory)
         .with_connection_handler(Some(Box::new(conn_hooks::ConnectionHooks::new(hooks))))
@@ -4637,14 +4664,180 @@ async fn async_main() -> Result<()> {
         domain: None,
     }));
 
+    let mut tcp_source = LowLatencyTcpSource::bind(args.bind, Arc::clone(&accept_rtt_ms))
+        .with_context(|| format!("binding low-latency TCP listener on {}", args.bind))?;
     info!(
         addr = %args.bind,
         user = %username,
-        "macrdp listening — connect with: mstsc / xfreerdp at port {} as {}",
+        notsent_lowat_bytes = tcp_notsent_lowat_bytes(),
+        "macrdp listening (macOS RV Wi-Fi QoS + TCP_NOTSENT_LOWAT enabled) — connect with: mstsc / xfreerdp at port {} as {}",
         args.bind.port(),
         username,
     );
-    Ok(server.run().await?)
+    Ok(server.serve(&mut tcp_source).await?)
+}
+
+/// Default `TCP_NOTSENT_LOWAT` cap (256 KiB): >4× LAN Wi-Fi BDP at 60+ Mbps so
+/// throughput is unthrottled, while preventing multi-megabyte kernel send-buffer
+/// bloat during transient wireless contention (`MACRDP_TCP_NOTSENT_LOWAT=0` disables).
+const DEFAULT_TCP_NOTSENT_LOWAT_BYTES: u32 = 256 * 1024;
+
+fn tcp_notsent_lowat_bytes() -> u32 {
+    std::env::var("MACRDP_TCP_NOTSENT_LOWAT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_TCP_NOTSENT_LOWAT_BYTES)
+}
+
+struct AcceptRttHook {
+    sampled: Arc<std::sync::atomic::AtomicU32>,
+    target: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl ironrdp_server::ConnectionHandler for AcceptRttHook {
+    fn on_authenticated(&mut self, success: bool, _reason: Option<&str>) {
+        if success {
+            let rtt = self.sampled.load(std::sync::atomic::Ordering::Relaxed);
+            if rtt > 0 && self.target.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                self.target.store(rtt, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Apply AirPlay / Sidecar-style low-latency socket options to an accepted RDP
+/// `TcpStream`: `TCP_NODELAY`, `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_RV`
+/// (Wi-Fi WMM `AC_VI` / `CS4` multimedia priority), and `TCP_NOTSENT_LOWAT`.
+fn configure_low_latency_tcp_stream(stream: &tokio::net::TcpStream, peer: std::net::SocketAddr) {
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(?peer, %error, "failed to set TCP_NODELAY");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd as _;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_RV: libc::c_int = 5; // Responsive Multimedia Audio/Video
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+
+        let fd = stream.as_raw_fd();
+        let svc_type: libc::c_int = NET_SERVICE_TYPE_RV;
+        // SAFETY: `fd` is a valid socket owned by `stream`; `svc_type` is a valid `c_int`.
+        let rc_qos = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                std::ptr::from_ref(&svc_type).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc_qos != 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::debug!(?peer, %err, "SO_NET_SERVICE_TYPE(RV) not applied");
+        }
+
+        let lowat = tcp_notsent_lowat_bytes();
+        if lowat > 0 {
+            let lowat_val = lowat as libc::c_int;
+            // SAFETY: `fd` is a valid TCP socket; `lowat_val` is a valid `c_int`.
+            let rc_lowat = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    TCP_NOTSENT_LOWAT,
+                    std::ptr::from_ref(&lowat_val).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc_lowat != 0 {
+                let err = std::io::Error::last_os_error();
+                tracing::debug!(?peer, %err, lowat, "TCP_NOTSENT_LOWAT not applied");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_tcp_srtt_ms(stream: &tokio::net::TcpStream) -> Option<u32> {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    // SAFETY: `tcp_connection_info` is a plain C struct, valid when zeroed.
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::tcp_connection_info>()).ok()?;
+    // SAFETY: `fd` is a live TCP socket; `info`/`len` match `TCP_CONNECTION_INFO`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_CONNECTION_INFO,
+            std::ptr::from_mut(&mut info).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then(|| info.tcpi_srtt.max(1))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sample_tcp_srtt_ms(_stream: &tokio::net::TcpStream) -> Option<u32> {
+    None
+}
+
+struct LowLatencyTcpSource {
+    listener: tokio::net::TcpListener,
+    accept_rtt_ms: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl LowLatencyTcpSource {
+    fn bind(
+        addr: std::net::SocketAddr,
+        accept_rtt_ms: Arc<std::sync::atomic::AtomicU32>,
+    ) -> std::io::Result<Self> {
+        let socket = match addr {
+            std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        let listener = socket.listen(1024)?;
+        Ok(Self {
+            listener,
+            accept_rtt_ms,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ironrdp_server::ConnectionSource for LowLatencyTcpSource {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept(
+        &mut self,
+    ) -> std::io::Result<Option<ironrdp_server::IncomingConnection<Self::Stream>>> {
+        let (stream, peer) = match self.listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                return Err(error);
+            }
+        };
+        configure_low_latency_tcp_stream(&stream, peer);
+        let rtt = sample_tcp_srtt_ms(&stream).unwrap_or(0);
+        self.accept_rtt_ms
+            .store(rtt, std::sync::atomic::Ordering::Relaxed);
+
+        let mut incoming = ironrdp_server::IncomingConnection::new(
+            stream,
+            ironrdp_server::TransportTls::Managed,
+            Some(peer),
+        );
+        if let Ok(local_addr) = incoming.stream.local_addr() {
+            incoming = incoming.with_local_addr(local_addr);
+        }
+        Ok(Some(incoming))
+    }
 }
 
 /// Resolves when the process receives SIGINT (Ctrl-C) or, on Unix, SIGTERM.
@@ -4779,6 +4972,53 @@ mod auto_unlock_submission_budget_tests {
     fn zero_budget_never_reserves() {
         let counter = AtomicU32::new(0);
         assert!(!try_reserve_submission(&counter, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_low_latency_tcp_socket_options_apply_cleanly() {
+        use std::os::fd::AsRawFd as _;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        const NET_SERVICE_TYPE_RV: libc::c_int = 5;
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let ((server_stream, peer), _client_stream) =
+            tokio::try_join!(listener.accept(), client_fut).unwrap();
+
+        super::configure_low_latency_tcp_stream(&server_stream, peer);
+        assert!(server_stream.nodelay().unwrap());
+
+        let fd = server_stream.as_raw_fd();
+        let mut svc_type: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc1 = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                std::ptr::from_mut(&mut svc_type).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc1, 0);
+        assert_eq!(svc_type, NET_SERVICE_TYPE_RV);
+
+        let mut lowat: libc::c_int = 0;
+        let mut len2 = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc2 = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                std::ptr::from_mut(&mut lowat).cast(),
+                &mut len2,
+            )
+        };
+        assert_eq!(rc2, 0);
+        assert_eq!(lowat as u32, super::DEFAULT_TCP_NOTSENT_LOWAT_BYTES);
     }
 }
 

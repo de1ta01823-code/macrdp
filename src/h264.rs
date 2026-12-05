@@ -73,6 +73,10 @@ use ironrdp_svc::ChannelFlags;
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
 
+use crate::progressive_egfx::{
+    boost_current_thread_qos, progressive_mailbox, DamageRect, ProgressiveFrameSource,
+    ProgressiveOutput, ProgressiveReceiver, ProgressiveSender, ProgressiveState,
+};
 use crate::refine::{self, Refine, RefineGate, Regions};
 use crate::videotoolbox::{EncodedFrame, Encoder};
 
@@ -182,6 +186,7 @@ fn share_bps(bps: u32, share: f64) -> u32 {
 /// adaptive bitrate, UDP) stays on `ConnectionContext` and is shared.
 struct ExtraSurface {
     encoder: Option<Encoder>,
+    progressive: Option<ProgressiveSender>,
     surface_id: u16,
     dims: (u16, u16),
     need_keyframe: bool,
@@ -208,6 +213,7 @@ enum ShipTarget {
 struct ConnectionContext {
     server_handle: GfxServerHandle,
     encoder: Option<Encoder>,
+    progressive: Option<ProgressiveSender>,
     surface_id: Option<u16>,
     /// --multi-monitor: the non-primary monitors' surfaces, in the layout's
     /// order (primary skipped). Empty in a single-monitor session.
@@ -469,7 +475,15 @@ impl ConnectionContext {
     /// of an IDR backoff), not one monitor.
     fn keyframe_all(&mut self) {
         self.need_keyframe = true;
-        self.extras.iter_mut().for_each(|e| e.need_keyframe = true);
+        if let Some(p) = self.progressive.as_ref() {
+            p.request_full_frame();
+        }
+        for e in &mut self.extras {
+            e.need_keyframe = true;
+            if let Some(p) = e.progressive.as_ref() {
+                p.request_full_frame();
+            }
+        }
     }
 
     /// The blank detector's time since the session started presenting:
@@ -2015,6 +2029,15 @@ pub struct Gfx {
     /// tiles, and a quiet screen's text tiles are sent again with ClearCodec.
     /// See `crate::refine`.
     lossless_text: bool,
+    /// Serve MS-RDPEGFX `RemoteFX Progressive` + `ClearCodec` dirty tiles to
+    /// clients that advertise EGFX with `AVC_DISABLED` (such as Windows App on
+    /// iOS and Android) instead of declining EGFX and falling back to legacy
+    /// `BitmapUpdate`. `MACRDP_EGFX_PROGRESSIVE=0` restores the decline path.
+    egfx_progressive: bool,
+    /// Maximum unacknowledged EGFX frames allowed in flight on the Progressive
+    /// path before `egfx-prog` waits on `FrameAcknowledge` (coalescing newer
+    /// captures in-place). `MACRDP_EGFX_PROGRESSIVE_MAX_UNACKED`, default 2.
+    prog_max_frame_lag: u64,
     /// The refinement frame that is being ZGFX-compressed and not sent yet.
     /// Lock order: this, then ctx (released again), then a pipeline.
     refine_job: Arc<Mutex<Option<RefineJob>>>,
@@ -2067,14 +2090,18 @@ impl ironrdp_pdu::Encode for ZgfxMessage {
 
 impl ironrdp_dvc::DvcEncode for ZgfxMessage {}
 
-/// One captured frame on its way to the encoder: BGRA bytes the encoder
-/// converts to NV12 itself, or an NV12 pixel buffer ScreenCaptureKit already
-/// converted on the GPU.
+/// One captured frame on its way to the encoder: BGRA bytes, a retained BGRA
+/// `CVPixelBuffer` (zero-copy on the Progressive path), or an NV12 pixel buffer
+/// ScreenCaptureKit already converted on the GPU.
 enum FrameInput<'a> {
     Bgra {
         bgra: &'a [u8],
         stride: usize,
         tiles: Option<FrameTiles<'a>>,
+    },
+    BgraPixelBuffer {
+        pb: &'a screencapturekit::cv::CVPixelBuffer,
+        damage: Option<Vec<DamageRect>>,
     },
     Nv12(&'a screencapturekit::cv::CVPixelBuffer),
 }
@@ -2298,6 +2325,20 @@ impl Gfx {
             "MACRDP_EGFX_LEGACY_HOLD_MS",
             3000,
         )));
+        let egfx_progressive = std::env::var("MACRDP_EGFX_PROGRESSIVE")
+            .ok()
+            .map(|s| {
+                !matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no"
+                )
+            })
+            .unwrap_or(true);
+        let prog_max_frame_lag = std::env::var("MACRDP_EGFX_PROGRESSIVE_MAX_UNACKED")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(2);
         let (width, height) = desktop_size.get();
         info!(
             ?wire_format,
@@ -2370,6 +2411,8 @@ impl Gfx {
             adaptive_seed_rtt_ms,
             reactivate_request: Arc::new(AtomicU32::new(0)),
             lossless_text: false,
+            egfx_progressive,
+            prog_max_frame_lag,
             refine_job: Arc::new(Mutex::new(None)),
         }
     }
@@ -2399,7 +2442,7 @@ impl Gfx {
         let guard = self.ctx.lock().unwrap();
         guard
             .as_ref()
-            .filter(|c| c.is_ready && self.tracks_tiles(c))
+            .filter(|c| c.is_ready && c.client_supports_avc && self.tracks_tiles(c))
             .and_then(|c| c.refine.lock().unwrap().compare_skip())
     }
 
@@ -2597,6 +2640,42 @@ impl Gfx {
         if ctx.resync_drain_until.is_some() {
             return Ok(true);
         }
+        if !ctx.client_supports_avc {
+            let Some(extra) = ctx.extras.get_mut(index) else {
+                return Ok(false);
+            };
+            let (w, h) = extra.dims;
+            if extra.progressive.is_none() {
+                let (tx, rx) = progressive_mailbox();
+                extra.progressive = Some(tx);
+                extra.submitted.store(0, Ordering::Relaxed);
+                extra.shipped.store(0, Ordering::Relaxed);
+                let gfx = self.clone();
+                let shipped = extra.shipped.clone();
+                std::thread::Builder::new()
+                    .name("egfx-prog-extra".into())
+                    .spawn(move || gfx.prog_ship_loop(rx, shipped, ShipTarget::Extra(index)))
+                    .map_err(|e| anyhow!("EGFX: failed to spawn extra progressive thread: {e}"))?;
+                info!(
+                    monitor_extra = index,
+                    w, h, "EGFX RemoteFX Progressive encoder for extra monitor initialized"
+                );
+            }
+            let force_full = std::mem::replace(&mut extra.need_keyframe, false);
+            let row_bytes = usize::from(w) * 4;
+            let min_len = stride * usize::from(h).saturating_sub(1) + row_bytes;
+            if stride < row_bytes || bgra.len() < min_len {
+                if force_full {
+                    extra.need_keyframe = true;
+                }
+                return Ok(true);
+            }
+            if let Some(prog) = extra.progressive.as_ref() {
+                let seq = prog.submit(bgra, stride, w, h, force_full)?;
+                extra.submitted.store(seq, Ordering::Relaxed);
+            }
+            return Ok(true);
+        }
         let now = Instant::now();
         if self.adaptive_enabled
             && frame_drop_at_floor(
@@ -2690,6 +2769,37 @@ impl Gfx {
         Ok(true)
     }
 
+    /// Whether trailing `--flush-frames` re-submits are needed after a screen
+    /// change goes idle. Only H.264/AVC decoders (`mstsc`'s 2-frame reorder
+    /// buffer) need trailing skip-P-frames; `RemoteFX Progressive` presents
+    /// immediately on `EndFrame`, so flushing wastes wakeup + lock cycles.
+    pub fn needs_flush_frames(&self) -> bool {
+        let guard = self.ctx.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|c| c.is_ready && c.client_supports_avc)
+    }
+
+    /// Zero-copy submission of a BGRA `CVPixelBuffer` plus optional pixel-space
+    /// damage rectangles from ScreenCaptureKit. On the non-AVC `RemoteFX
+    /// Progressive` path, the `CVPixelBuffer` is retained in the coalescing
+    /// mailbox without locking or copying on the capture thread.
+    pub fn submit_bgra_pixel_buffer(
+        &self,
+        pixel_buffer: &screencapturekit::cv::CVPixelBuffer,
+        damage: Option<Vec<DamageRect>>,
+        request_keyframe: bool,
+    ) -> Result<bool> {
+        self.submit_frame(
+            FrameInput::BgraPixelBuffer {
+                pb: pixel_buffer,
+                damage,
+            },
+            request_keyframe,
+            false,
+        )
+    }
+
     pub fn submit_nv12(
         &self,
         pixel_buffer: &screencapturekit::cv::CVPixelBuffer,
@@ -2723,6 +2833,65 @@ impl Gfx {
             };
             if !ctx.is_ready {
                 return Ok(false); // channel not negotiated yet (or non-EGFX client)
+            }
+            if !ctx.client_supports_avc {
+                if flush {
+                    return Ok(true);
+                }
+                if self.watchdog_enabled {
+                    let now = Instant::now();
+                    let on_udp = self.egfx_on_udp.load(Ordering::Relaxed);
+                    if on_udp && ctx.egfx_udp_since.is_none() {
+                        ctx.egfx_udp_since = Some(now);
+                    }
+                    let since_ack =
+                        udp_watchdog_since_ack(now, ctx.last_ack_at, ctx.egfx_udp_since);
+                    if should_demigrate_to_tcp(
+                        now.saturating_duration_since(ctx.last_ship_at),
+                        since_ack,
+                        ctx.acks_suspended,
+                        on_udp,
+                        self.egfx_on_lossy.load(Ordering::Relaxed),
+                        ctx.demigrated,
+                        self.watchdog_active_window,
+                        self.watchdog_wedge_timeout,
+                    ) {
+                        ctx.keyframe_all();
+                        ctx.last_acked_frame_id.store(
+                            ctx.last_shipped_frame_id.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        ctx.demigrated = true;
+                        self.demigrate_request.store(true, Ordering::Relaxed);
+                        warn!(
+                            since_ack_ms = since_ack.as_millis() as u64,
+                            "EGFX-over-UDP reliable tunnel wedged on Progressive session — \
+                             de-migrating to TCP + forcing full surface repaint"
+                        );
+                    }
+                }
+                {
+                    let now = Instant::now();
+                    let shipped = ctx.last_shipped_frame_id.load(Ordering::Relaxed);
+                    let acked = ctx.last_acked_frame_id.load(Ordering::Relaxed);
+                    match resync_drain_step(ctx.resync_drain_until, now, shipped, acked) {
+                        ResyncDrain::Off => {}
+                        ResyncDrain::Hold => return Ok(true),
+                        ResyncDrain::Done => {
+                            ctx.resync_drain_until = None;
+                            info!(
+                                unacked_frames = shipped.saturating_sub(acked),
+                                "manual A/V resync: client decoder drained — shipping full Progressive frame"
+                            );
+                        }
+                    }
+                }
+                if ctx.surface_id.is_none() || ctx.progressive.is_none() {
+                    self.setup_locked(ctx)?;
+                }
+                let force_full = std::mem::replace(&mut ctx.need_keyframe, false);
+                drop(guard);
+                return self.submit_progressive_frame(frame, force_full);
             }
             // Lossless text refinement: the tiles this frame changed stay
             // marked until a frame is encoded, also when this one is dropped
@@ -2827,7 +2996,7 @@ impl Gfx {
             // connection-wide levers (reactivate, drop): the re-map acts on the
             // primary surface alone. QoE names a frame, not a surface, so a
             // blank client is one that presents none of them.
-            if self.blank_recovery_enabled && ctx.surface_id.is_some() {
+            if self.blank_recovery_enabled && ctx.client_supports_avc && ctx.surface_id.is_some() {
                 // A GENUINELY-ESTABLISHED connection clears the reconnect-storm
                 // guard: the consecutive-drop counter only tracks UNBROKEN runs
                 // of blank-dropped connections (see `blank_drop_capped`).
@@ -3230,7 +3399,7 @@ impl Gfx {
             let regions = if self.lossless_text && ctx.extras.is_empty() {
                 let tiles = match &frame {
                     FrameInput::Bgra { tiles, .. } => *tiles,
-                    FrameInput::Nv12(_) => None,
+                    FrameInput::BgraPixelBuffer { .. } | FrameInput::Nv12(_) => None,
                 };
                 let surface_dims = ctx.dims;
                 let whole = force_keyframe
@@ -3252,6 +3421,13 @@ impl Gfx {
             match frame {
                 FrameInput::Bgra { bgra, stride, .. } => {
                     encoder.encode_bgra(bgra, stride, force_keyframe)?
+                }
+                FrameInput::BgraPixelBuffer { pb, .. } => {
+                    use screencapturekit::cv::CVPixelBufferLockFlags;
+                    let guard = pb
+                        .lock(CVPixelBufferLockFlags::READ_ONLY)
+                        .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+                    encoder.encode_bgra(guard.as_slice(), guard.bytes_per_row(), force_keyframe)?
                 }
                 FrameInput::Nv12(pb) => encoder.encode_pixel_buffer(pb, force_keyframe)?,
             }
@@ -3314,7 +3490,9 @@ impl Gfx {
                 .as_ref()
                 .filter(|ctx| self.tracks_tiles(ctx))
                 .map(|ctx| {
-                    let ready = ctx.is_ready && ctx.encoder.is_some() && ctx.dims == dims;
+                    let ready = ctx.is_ready
+                        && (ctx.encoder.is_some() || ctx.progressive.is_some())
+                        && ctx.dims == dims;
                     // `>=`: frames of a replaced encoder can still count as
                     // shipped after the counters were reset.
                     let pipeline_empty = ctx.shipped.load(Ordering::Relaxed)
@@ -4007,6 +4185,7 @@ impl Gfx {
                     } else {
                         ctx.extras.push(ExtraSurface {
                             encoder: None,
+                            progressive: None,
                             surface_id: sid,
                             dims: (m.width, m.height),
                             need_keyframe: true,
@@ -4054,42 +4233,62 @@ impl Gfx {
         // Encoder dims always follow the surface's creation dims, so an
         // encoder (re)build can never disagree with an existing surface.
         let (width, height) = ctx.dims;
-        if ctx.encoder.is_none() {
-            // Pass actual dims; VideoToolbox pads to 16-px macroblocks
-            // internally and encodes the crop in the SPS, so the client
-            // decodes back to actual dims.
-            // Start at the connection's current adaptive target, not the raw
-            // ceiling: equal to the ceiling unless the RTT seed lowered it
-            // (slow link) or the controller already adjusted it (encoder
-            // rebuild mid-connection).
-            let mut encoder = Encoder::new(
-                width,
-                height,
-                self.fps,
-                share_bps(ctx.adaptive_target_bps, ctx.primary_share),
-                self.keyframe_secs,
-            )?;
-            // Hand VT's output channel to a dedicated ship thread (push model),
-            // so encoded frames are sent the instant they're ready, off the
-            // capture thread. The thread exits when the encoder is dropped (on
-            // connection teardown) and its sender closes.
-            let rx = encoder
-                .take_receiver()
-                .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
-            ctx.encoder = Some(encoder);
+        if ctx.client_supports_avc {
+            if ctx.encoder.is_none() {
+                // Pass actual dims; VideoToolbox pads to 16-px macroblocks
+                // internally and encodes the crop in the SPS, so the client
+                // decodes back to actual dims.
+                // Start at the connection's current adaptive target, not the raw
+                // ceiling: equal to the ceiling unless the RTT seed lowered it
+                // (slow link) or the controller already adjusted it (encoder
+                // rebuild mid-connection).
+                let mut encoder = Encoder::new(
+                    width,
+                    height,
+                    self.fps,
+                    share_bps(ctx.adaptive_target_bps, ctx.primary_share),
+                    self.keyframe_secs,
+                )?;
+                // Hand VT's output channel to a dedicated ship thread (push model),
+                // so encoded frames are sent the instant they're ready, off the
+                // capture thread. The thread exits when the encoder is dropped (on
+                // connection teardown) and its sender closes.
+                let rx = encoder
+                    .take_receiver()
+                    .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
+                ctx.encoder = Some(encoder);
+                ctx.refine.lock().unwrap().on_new_encoder();
+                // Fresh throttle counters for this connection.
+                ctx.submitted.store(0, Ordering::Relaxed);
+                ctx.shipped.store(0, Ordering::Relaxed);
+                let gfx = self.clone();
+                let shipped = ctx.shipped.clone();
+                std::thread::Builder::new()
+                    .name("egfx-ship".into())
+                    .spawn(move || gfx.ship_loop(rx, shipped, ShipTarget::Primary))
+                    .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
+                info!(
+                    bitrate_bps = share_bps(ctx.adaptive_target_bps, ctx.primary_share),
+                    "EGFX VideoToolbox encoder initialized + ship thread started"
+                );
+            }
+        } else if ctx.progressive.is_none() {
+            let (tx, rx) = progressive_mailbox();
+            ctx.progressive = Some(tx);
             ctx.refine.lock().unwrap().on_new_encoder();
-            // Fresh throttle counters for this connection.
             ctx.submitted.store(0, Ordering::Relaxed);
             ctx.shipped.store(0, Ordering::Relaxed);
             let gfx = self.clone();
             let shipped = ctx.shipped.clone();
             std::thread::Builder::new()
-                .name("egfx-ship".into())
-                .spawn(move || gfx.ship_loop(rx, shipped, ShipTarget::Primary))
-                .map_err(|e| anyhow!("EGFX: failed to spawn ship thread: {e}"))?;
+                .name("egfx-prog".into())
+                .spawn(move || gfx.prog_ship_loop(rx, shipped, ShipTarget::Primary))
+                .map_err(|e| anyhow!("EGFX: failed to spawn progressive ship thread: {e}"))?;
             info!(
-                bitrate_bps = share_bps(ctx.adaptive_target_bps, ctx.primary_share),
-                "EGFX VideoToolbox encoder initialized + ship thread started"
+                w = width,
+                h = height,
+                max_unacked = self.prog_max_frame_lag,
+                "EGFX RemoteFX Progressive dirty-tile encoder initialized + ship thread started"
             );
         }
         // stats: publish the per-connection baseline (no-op unless --stats-endpoint).
@@ -4242,6 +4441,7 @@ impl Gfx {
             // `submit_bgra` run `setup_locked` (which also rebuilds the
             // encoder and resets the throttle counters).
             ctx.encoder = None;
+            ctx.progressive = None;
             ctx.surface_id = None;
             ctx.extras.clear();
             ctx.need_keyframe = true;
@@ -4545,6 +4745,313 @@ impl Gfx {
         Ok(())
     }
 
+    fn submit_progressive_frame(&self, frame: FrameInput<'_>, force_full: bool) -> Result<bool> {
+        if self.lossless_text {
+            self.flush_refine_job();
+        }
+
+        // Fast zero-copy path: retain the SCK `CVPixelBuffer` directly in the
+        // progressive mailbox without locking or copying ~22 MB on the capture task.
+        if let FrameInput::BgraPixelBuffer { pb, damage } = frame {
+            let mut guard = self.ctx.lock().unwrap();
+            let Some(ctx) = guard.as_mut() else {
+                return Ok(true);
+            };
+            if !ctx.is_ready {
+                return Ok(true);
+            }
+            let (w, h) = ctx.dims;
+            if w == 0 || h == 0 || pb.width() < usize::from(w) || pb.height() < usize::from(h) {
+                if force_full {
+                    ctx.need_keyframe = true;
+                }
+                return Ok(true);
+            }
+            if let Some(prog) = ctx.progressive.as_ref() {
+                let seq = prog.submit_pixel_buffer(pb, w, h, force_full, damage)?;
+                ctx.submitted.store(seq, Ordering::Relaxed);
+            }
+            return Ok(true);
+        }
+
+        let mut nv12_scratch = Vec::new();
+        let (bgra, stride): (&[u8], usize) = match frame {
+            FrameInput::Bgra { bgra, stride, .. } => (bgra, stride),
+            FrameInput::BgraPixelBuffer { .. } => unreachable!(),
+            FrameInput::Nv12(pb) => {
+                use screencapturekit::cv::CVPixelBufferLockFlags;
+                let guard = pb
+                    .lock(CVPixelBufferLockFlags::READ_ONLY)
+                    .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+                let y = guard
+                    .plane_data(0)
+                    .ok_or_else(|| anyhow!("NV12 frame has no luma plane"))?;
+                let cbcr = guard
+                    .plane_data(1)
+                    .ok_or_else(|| anyhow!("NV12 frame has no chroma plane"))?;
+                let w = guard.width();
+                let h = guard.height();
+                crate::videotoolbox::nv12_full_range_to_bgra(
+                    y,
+                    guard.bytes_per_row_of_plane(0),
+                    cbcr,
+                    guard.bytes_per_row_of_plane(1),
+                    w,
+                    h,
+                    &mut nv12_scratch,
+                )?;
+                (&nv12_scratch, w * 4)
+            }
+        };
+
+        let mut guard = self.ctx.lock().unwrap();
+        let Some(ctx) = guard.as_mut() else {
+            return Ok(true);
+        };
+        if !ctx.is_ready {
+            return Ok(true);
+        }
+        let (w, h) = ctx.dims;
+        let row_bytes = usize::from(w) * 4;
+        let min_len = stride * usize::from(h).saturating_sub(1) + row_bytes;
+        if w == 0 || h == 0 || stride < row_bytes || bgra.len() < min_len {
+            if force_full {
+                ctx.need_keyframe = true;
+            }
+            return Ok(true);
+        }
+        if let Some(prog) = ctx.progressive.as_ref() {
+            let seq = prog.submit(bgra, stride, w, h, force_full)?;
+            ctx.submitted.store(seq, Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
+    /// How long `prog_ship_loop` should wait on `FrameAcknowledge` before
+    /// popping and encoding the latest frame in the mailbox (`None` = send now).
+    fn prog_ack_wait(&self) -> Option<Duration> {
+        let mut guard = self.ctx.lock().unwrap();
+        let ctx = guard.as_mut()?;
+        if !ctx.is_ready || !ctx.egfx_acks_seen || ctx.acks_suspended {
+            return None;
+        }
+        let lag = ctx
+            .last_shipped_frame_id
+            .load(Ordering::Relaxed)
+            .saturating_sub(ctx.last_acked_frame_id.load(Ordering::Relaxed));
+        let max_lag = if self.egfx_on_udp.load(Ordering::Relaxed) {
+            self.max_frame_lag.min(4)
+        } else {
+            self.prog_max_frame_lag
+        };
+        if lag <= max_lag {
+            return None;
+        }
+        // Safety valve: if acks stall without sending the suspend sentinel,
+        // still allow a trickle frame after 250 ms so the session never freezes.
+        let now = Instant::now();
+        if now.saturating_duration_since(ctx.last_ack_advance_at) >= Duration::from_millis(250)
+            && now.saturating_duration_since(ctx.last_throttle_ship) >= UDP_THROTTLE_FLOOR
+        {
+            ctx.last_throttle_ship = now;
+            return None;
+        }
+        Some(Duration::from_millis(20))
+    }
+
+    /// Worker loop for non-AVC EGFX sessions: waits for `FrameAcknowledge`
+    /// clearance, pops the latest coalesced frame from `rx`, encodes only
+    /// changed 64×64 tiles via `RemoteFX Progressive`, and ships them.
+    fn prog_ship_loop(&self, rx: ProgressiveReceiver, shipped: Arc<AtomicU64>, target: ShipTarget) {
+        boost_current_thread_qos();
+        let mut state = ProgressiveState::new(0, 0);
+        while rx.wait_for_pending() {
+            while let Some(wait) = self.prog_ack_wait() {
+                if !rx.wait_timeout(wait) {
+                    debug!(
+                        "EGFX progressive ship loop exiting (mailbox closed while waiting for ack)"
+                    );
+                    return;
+                }
+            }
+            let Some(frame) = rx.take_pending() else {
+                continue;
+            };
+            let damage_opt = frame.damage.as_option();
+            let encoded = match frame.source {
+                ProgressiveFrameSource::PixelBuffer(pb) => {
+                    use screencapturekit::cv::CVPixelBufferLockFlags;
+                    match pb.lock(CVPixelBufferLockFlags::READ_ONLY) {
+                        Ok(guard) => state.encode_dirty_with_damage(
+                            guard.as_slice(),
+                            guard.bytes_per_row(),
+                            frame.width,
+                            frame.height,
+                            frame.force_full,
+                            damage_opt,
+                        ),
+                        Err(e) => Err(anyhow!("CVPixelBuffer::lock OSStatus {e}")),
+                    }
+                }
+                ProgressiveFrameSource::OwnedBgra { bgra, stride } => {
+                    let res = state.encode_dirty_with_damage(
+                        &bgra,
+                        stride,
+                        frame.width,
+                        frame.height,
+                        frame.force_full,
+                        damage_opt,
+                    );
+                    rx.recycle_buffer(bgra);
+                    res
+                }
+            };
+
+            match encoded {
+                Ok(Some(out)) => {
+                    if let Err(e) = self.ship_progressive_frame(out, target) {
+                        warn!(error = ?e, "EGFX ship_progressive_frame failed");
+                        state.reset();
+                    }
+                }
+                Ok(None) => {
+                    if matches!(target, ShipTarget::Primary) {
+                        let refine = {
+                            let guard = self.ctx.lock().unwrap();
+                            guard
+                                .as_ref()
+                                .filter(|c| self.tracks_tiles(c))
+                                .map(|c| c.refine.clone())
+                        };
+                        if let Some(r) = refine {
+                            let mut r = r.lock().unwrap();
+                            r.on_unchanged();
+                            if r.due().is_none() {
+                                r.poll_later(Instant::now());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = ?e, "EGFX progressive tile encode failed");
+                    state.reset();
+                }
+            }
+            shipped.store(frame.seq, Ordering::Relaxed);
+        }
+        debug!("EGFX progressive ship loop exiting (mailbox closed)");
+    }
+
+    fn ship_progressive_frame(&self, out: ProgressiveOutput, target: ShipTarget) -> Result<()> {
+        let (dvc_messages, egfx_channel_id) = {
+            // Preserve the lock-order invariant: read from `ctx` and release it
+            // BEFORE locking `server_handle`.
+            let (surface_id, epoch, server_handle, last_shipped, ship_times, refine) = {
+                let mut guard = self.ctx.lock().unwrap();
+                let ctx = guard
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("EGFX: ctx vanished mid-submit"))?;
+                let surface_id = match target {
+                    ShipTarget::Primary => ctx
+                        .surface_id
+                        .ok_or_else(|| anyhow!("EGFX: no surface_id"))?,
+                    ShipTarget::Extra(i) => {
+                        ctx.extras
+                            .get(i)
+                            .ok_or_else(|| anyhow!("EGFX: extra surface {i} gone"))?
+                            .surface_id
+                    }
+                };
+                let epoch = ctx.epoch;
+                ctx.note_ship(Instant::now());
+                if let Some(s) = crate::stats::global() {
+                    s.queue_delay_ms
+                        .store(ctx.queue_delay_ms.round() as u32, Ordering::Relaxed);
+                    s.rtt_ms
+                        .store(self.link_rtt_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+                    s.fps.store(self.fps, Ordering::Relaxed);
+                }
+                let refine = (matches!(target, ShipTarget::Primary) && self.tracks_tiles(ctx))
+                    .then(|| ctx.refine.clone());
+                (
+                    surface_id,
+                    epoch,
+                    ctx.server_handle.clone(),
+                    ctx.last_shipped_frame_id.clone(),
+                    ctx.ship_times.clone(),
+                    refine,
+                )
+            };
+
+            let mut server = server_handle.lock().unwrap();
+            let egfx_channel_id = server
+                .channel_id()
+                .ok_or_else(|| anyhow!("EGFX: channel_id not assigned"))?;
+            let ts_ms =
+                u32::try_from(epoch.elapsed().as_millis() % u128::from(u32::MAX)).unwrap_or(0);
+            let payload_bytes = out.data.len();
+            let sent = server.send_remotefx_progressive_frame(surface_id, 0, out.data, ts_ms);
+
+            if let Some(frame_id) = sent {
+                last_shipped.fetch_max(u64::from(frame_id), Ordering::Relaxed);
+                if let Some(s) = crate::stats::global() {
+                    s.frames_sent.store(u64::from(frame_id), Ordering::Relaxed);
+                }
+                ship_times.lock().unwrap()[frame_id as usize % RTT_RING] =
+                    (u64::from(frame_id), Instant::now());
+                if out.is_full_frame {
+                    debug!(
+                        frame_id,
+                        tiles = out.tile_count,
+                        payload_bytes,
+                        "EGFX shipped full RemoteFX Progressive frame"
+                    );
+                } else {
+                    trace!(
+                        frame_id,
+                        tiles = out.tile_count,
+                        payload_bytes,
+                        "EGFX shipped dirty-tile RemoteFX Progressive frame"
+                    );
+                }
+            } else {
+                return Err(anyhow!("send_remotefx_progressive_frame returned None"));
+            }
+
+            let dvc = server.drain_output();
+            drop(server);
+
+            if let Some(r) = refine.as_ref() {
+                let now = Instant::now();
+                let mut r = r.lock().unwrap();
+                r.on_encoded(0, out.regions);
+                let shipped_reg = r.take_regions(0);
+                r.on_shipped(&shipped_reg, now);
+            }
+
+            (dvc, egfx_channel_id)
+        };
+
+        if dvc_messages.is_empty() {
+            return Ok(());
+        }
+        let svc_messages =
+            encode_dvc_messages(egfx_channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL)
+                .map_err(|e| anyhow!("encode_dvc_messages failed: {e}"))?;
+        let sender = self
+            .sender
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("EGFX: server-event sender not set"))?;
+        sender
+            .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+                messages: svc_messages,
+            }))
+            .map_err(|_| anyhow!("EGFX: ServerEvent send failed (event loop closed)"))?;
+        Ok(())
+    }
+
     /// Frame the encoded NALs for the wire per the selected `WireFormat`,
     /// prepending SPS/PPS (from VT's format description) on keyframes.
     fn frame_payload(&self, f: &EncodedFrame) -> Vec<u8> {
@@ -4595,6 +5102,7 @@ impl Gfx {
     pub(crate) fn build_connection_server(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let handler = Box::new(GfxHandler {
             ctx: self.ctx.clone(),
+            egfx_progressive: self.egfx_progressive,
         });
         // A fresh `GraphicsPipelineServer` per connection — its surface-id
         // allocator resets to 0, so every (re)connect creates surface id 0. This
@@ -4637,6 +5145,7 @@ impl Gfx {
         *self.ctx.lock().unwrap() = Some(ConnectionContext {
             server_handle: handle.clone(),
             encoder: None,
+            progressive: None,
             surface_id: None,
             extras: Vec::new(),
             primary_share: 1.0,
@@ -4775,6 +5284,7 @@ fn describe_unparsed_capset(version: u32, data: &[u8], reason: &str) -> String {
 /// MUST NOT lock `server_handle` from these — the server mutex is already held.
 struct GfxHandler {
     ctx: Arc<Mutex<Option<ConnectionContext>>>,
+    egfx_progressive: bool,
 }
 
 impl GraphicsPipelineHandler for GfxHandler {
@@ -4836,12 +5346,10 @@ impl GraphicsPipelineHandler for GfxHandler {
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
-            // Only drive the H.264 path if the client advertised AVC420 decode
-            // support. Otherwise leave is_ready false → submit_bgra returns
-            // Ok(false) → capture.rs uses legacy BitmapUpdate. Shipping AVC420
-            // to a non-AVC client gets it rejected (ERROR_NOT_SUPPORTED) and
-            // kills the graphics channel.
-            if ctx.client_supports_avc {
+            // Serve EGFX when the client supports AVC420 (H.264), OR when it is
+            // a non-AVC EGFX client (such as Windows App on iOS/Android) and our
+            // `RemoteFX Progressive` + `ClearCodec` dirty-tile pipeline is enabled.
+            if ctx.client_supports_avc || self.egfx_progressive {
                 // Only on the first ready: a mid-session capabilities
                 // re-advertise must not push detection back by an arm delay.
                 if !ctx.is_ready {
@@ -4849,16 +5357,13 @@ impl GraphicsPipelineHandler for GfxHandler {
                 } else {
                     // A mid-session re-advertise: the client cleared its
                     // surfaces before sending it, and upstream cleared its
-                    // surface table without a DeleteSurface. Nothing showed
-                    // until the surfaces were recreated: live on the mini
-                    // 2026-11-30, mstsc re-advertised 55 ms after a
-                    // DYNVC_SOFT_SYNC_REQUEST that came as the first frames
-                    // shipped, and the session had sound but a black desktop.
-                    // Forgetting the surface makes the next frame run
-                    // `setup_locked`'s full path: RESET_GRAPHICS with the
-                    // monitor layout, CreateSurface + MapSurfaceToOutput for
-                    // each monitor, then the keyframe requested below.
+                    // surface table without a DeleteSurface. Forgetting the
+                    // surface (and dropping any Progressive worker) makes the
+                    // next frame run `setup_locked`'s full path: RESET_GRAPHICS
+                    // with the monitor layout, CreateSurface + MapSurfaceToOutput,
+                    // then a full frame.
                     ctx.surface_id = None;
+                    ctx.progressive = None;
                     info!(
                         "EGFX: the client re-advertised its capabilities — recreating the surfaces"
                     );
@@ -4866,22 +5371,24 @@ impl GraphicsPipelineHandler for GfxHandler {
                 ctx.is_ready = true;
                 ctx.egfx_ever_ready = true;
                 ctx.keyframe_all();
-                info!(?negotiated, "EGFX channel ready (H.264 active)");
+                if ctx.client_supports_avc {
+                    info!(?negotiated, "EGFX channel ready (H.264 active)");
+                } else {
+                    info!(
+                        ?negotiated,
+                        "EGFX channel ready (RemoteFX Progressive + ClearCodec active for non-AVC client)"
+                    );
+                }
             } else {
                 ctx.is_ready = false;
-                // Decline at the CHANNEL level, not just skip-using-it: flag
-                // the bridge to discard this connection's EGFX output so the
-                // CapabilitiesConfirm upstream just queued is never sent.
-                // Confirming the pipeline and then shipping legacy bitmap
-                // updates anyway is a protocol violation Windows App for
-                // Android (EGFX advertised with AVC_DISABLED on every capset)
-                // hard-disconnects on; an unconfirmed pipeline is the normal
-                // "not yet active" state every client renders legacy in.
+                // Escape hatch (`MACRDP_EGFX_PROGRESSIVE=0`): decline at the
+                // CHANNEL level so `CapabilitiesConfirm` is discarded and the
+                // client stays on legacy `BitmapUpdate`.
                 ctx.egfx_declined.store(true, Ordering::Relaxed);
                 warn!(
                     ?negotiated,
-                    "EGFX client advertised no AVC420 support — declining the graphics \
-                     pipeline (no CapabilitiesConfirm) and serving legacy BitmapUpdate"
+                    "EGFX client advertised no AVC420 support and MACRDP_EGFX_PROGRESSIVE=0 — \
+                     declining the graphics pipeline and serving legacy BitmapUpdate"
                 );
             }
         }
@@ -4912,11 +5419,29 @@ impl GraphicsPipelineHandler for GfxHandler {
             // lossless refinement frame does not count: it is not H.264 decode
             // progress (the blank detector and the resync drain read it so),
             // and the frame has no ship time for the RTT sample.
+            if ctx.acks_suspended {
+                if let Some(p) = ctx.progressive.as_ref() {
+                    p.notify_ack();
+                }
+                for e in &ctx.extras {
+                    if let Some(p) = e.progressive.as_ref() {
+                        p.notify_ack();
+                    }
+                }
+            }
             if !ctx.acks_suspended && !refine_frame {
                 ctx.last_acked_frame_id
                     .store(u64::from(frame_id), Ordering::Relaxed);
                 ctx.egfx_acks_seen = true;
                 ctx.last_ack_advance_at = Instant::now();
+                if let Some(p) = ctx.progressive.as_ref() {
+                    p.notify_ack();
+                }
+                for e in &ctx.extras {
+                    if let Some(p) = e.progressive.as_ref() {
+                        p.notify_ack();
+                    }
+                }
                 // Ack-RTT sample for the adaptive controller's queue-delay
                 // signal: time since this exact frame left send_avc420_frame.
                 let (slot_id, shipped_at) =
@@ -5084,6 +5609,7 @@ impl GraphicsPipelineHandler for GfxHandler {
             );
             ctx.is_ready = false;
             ctx.encoder = None;
+            ctx.progressive = None;
             ctx.surface_id = None;
             ctx.extras.clear();
             ctx.need_keyframe = true;
@@ -8371,6 +8897,7 @@ mod tests {
         let ready_at = Instant::now();
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         }
         .on_ready(&avc_ready());
 
@@ -8563,6 +9090,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         }
         .on_ready(&avc_ready());
 
@@ -8586,6 +9114,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         }
         .on_ready(&avc_ready());
         {
@@ -8604,6 +9133,7 @@ mod tests {
         }
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         }
         .on_ready(&avc_ready());
         assert_eq!(
@@ -8612,7 +9142,8 @@ mod tests {
         );
     }
 
-    /// A declined (no-AVC) client never goes ready, so its clocks are left alone.
+    /// A declined (no-AVC, progressive fallback off) client never goes ready,
+    /// so its clocks are left alone.
     #[test]
     fn a_declined_client_does_not_start_the_clocks() {
         let gfx = gfx_with_context();
@@ -8625,13 +9156,84 @@ mod tests {
             .start_clocks(built);
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: false,
         }
-        .on_ready(&avc_ready()); // client_supports_avc is false: declined
+        .on_ready(&avc_ready()); // client_supports_avc is false + progressive off: declined
 
         let guard = gfx.ctx.lock().unwrap();
         let ctx = guard.as_ref().unwrap();
         assert!(!ctx.is_ready);
         assert_eq!(clocks(ctx), [built; 11]);
+    }
+
+    /// With `egfx_progressive` enabled (the default), a non-AVC EGFX client
+    /// (such as iOS Windows App advertising `AVC_DISABLED`) goes ready instead
+    /// of being declined, starts its connection clocks, and ships `RemoteFX
+    /// Progressive` frames over EGFX.
+    #[test]
+    fn non_avc_client_goes_ready_and_ships_progressive_egfx() {
+        let mut gfx = gfx_with_context();
+        gfx.desktop_size = crate::capture::SharedDesktopSize::new(64, 64);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *gfx.sender.lock().unwrap() = Some(tx);
+
+        // Negotiate a real non-AVC EGFX client against the connection's server_handle.
+        let handle = gfx
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .server_handle
+            .clone();
+        {
+            use ironrdp_core::{Encode, WriteCursor};
+            use ironrdp_egfx::pdu::{GfxPdu, RawCapabilitySet};
+            let adv = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu(vec![
+                RawCapabilitySet::from(&CapabilitySet::V10 {
+                    flags: CapabilitiesV10Flags::AVC_DISABLED,
+                }),
+            ]));
+            let mut raw = vec![0u8; adv.size()];
+            adv.encode(&mut WriteCursor::new(&mut raw)).unwrap();
+            let mut server = handle.lock().unwrap();
+            let _ = ironrdp_dvc::DvcProcessor::start(&mut *server, 7).unwrap();
+            let _ = ironrdp_dvc::DvcProcessor::process(&mut *server, 7, &raw).unwrap();
+            let _ = server.drain_output();
+        }
+
+        assert!(gfx.pipeline_ready());
+        assert!(!gfx.pipeline_pending());
+        assert!(!gfx
+            .ctx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .egfx_declined
+            .load(Ordering::Relaxed));
+
+        let bgra = vec![0x42u8; 64 * 64 * 4];
+        assert!(gfx.submit_bgra(&bgra, 64 * 4, false, false).unwrap());
+
+        // Wait briefly for `egfx-prog` worker thread to encode & emit SendMessages.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_egfx = false;
+        while Instant::now() < deadline {
+            if let Ok(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages })) =
+                rx.try_recv()
+            {
+                if !messages.is_empty() {
+                    got_egfx = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            got_egfx,
+            "non-AVC EGFX session must emit Progressive DVC messages"
+        );
     }
 
     /// The capture loop holds a pre-EGFX frame only while the pipeline is
@@ -8651,16 +9253,29 @@ mod tests {
             .client_supports_avc = true;
         GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         }
         .on_ready(&avc_ready());
         assert!(gfx.pipeline_ready());
         assert!(!gfx.pipeline_pending());
 
+        // Non-AVC with progressive enabled (default) -> ready, not declined!
+        let prog_ready = gfx_with_context();
+        GfxHandler {
+            ctx: prog_ready.ctx.clone(),
+            egfx_progressive: true,
+        }
+        .on_ready(&avc_ready());
+        assert!(prog_ready.pipeline_ready());
+        assert!(!prog_ready.pipeline_pending());
+
+        // Non-AVC with progressive disabled -> declined!
         let declined = gfx_with_context();
         GfxHandler {
             ctx: declined.ctx.clone(),
+            egfx_progressive: false,
         }
-        .on_ready(&avc_ready()); // no AVC
+        .on_ready(&avc_ready()); // no AVC, progressive off
         assert!(!declined.pipeline_ready());
         assert!(!declined.pipeline_pending());
 
@@ -8687,6 +9302,7 @@ mod tests {
         }
         let handler = || GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         };
         handler().on_ready(&avc_ready());
         assert!(gfx.refine_due(Duration::from_millis(4)).is_some());
@@ -8722,6 +9338,7 @@ mod tests {
             .on_chunk_queued(7, 1, Instant::now());
         let mut handler = GfxHandler {
             ctx: gfx.ctx.clone(),
+            egfx_progressive: true,
         };
         let acked = |gfx: &Gfx| {
             let guard = gfx.ctx.lock().unwrap();

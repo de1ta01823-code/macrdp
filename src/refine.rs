@@ -233,6 +233,30 @@ impl TileGrid {
         self.set[(row * self.cols + col) as usize] = false;
     }
 
+    /// Mark every tile overlapping the pixel rectangle `[x0, x1) × [y0, y1)`.
+    pub fn mark_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        if self.width == 0 || self.height == 0 || x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let x0 = x0.min(self.width - 1);
+        let y0 = y0.min(self.height - 1);
+        let x1 = x1.min(self.width);
+        let y1 = y1.min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let c0 = self.col_of(x0);
+        let c1 = self.col_of(x1 - 1);
+        let r0 = self.row_of(y0);
+        let r1 = self.row_of(y1 - 1);
+        for r in r0..=r1 {
+            let row_off = (r * self.cols) as usize;
+            for c in c0..=c1 {
+                self.set[row_off + c as usize] = true;
+            }
+        }
+    }
+
     pub fn tile_rect(&self, col: u32, row: u32) -> TileRect {
         let (x0, x1) = (self.x_edge(col), self.x_edge(col + 1));
         let (y0, y1) = (self.y_edge(row), self.y_edge(row + 1));

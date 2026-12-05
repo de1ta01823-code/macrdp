@@ -874,15 +874,20 @@ fn adopt_client_size(
     current: (u16, u16),
     client: DesktopSize,
 ) -> Option<DesktopSize> {
-    if auto_size
-        && (client.width, client.height) != current
-        && (200..=8192).contains(&client.width)
-        && (200..=8192).contains(&client.height)
+    if !auto_size || !(200..=8192).contains(&client.width) || !(200..=8192).contains(&client.height)
     {
-        Some(client)
-    } else {
-        None
+        return None;
     }
+    // Align down to even dimensions: CGVirtualDisplay HiDPI 2x modes and 4:2:0
+    // encoders operate on 2-pixel pairs, and iOS Windows App sends an odd
+    // UIKit view height (e.g. 2032x1021) via MS-RDPEDISP a few seconds after
+    // connecting at 2032x1020, which otherwise triggers a spurious resize
+    // reactivation and a 1-px height mismatch.
+    let aligned = DesktopSize {
+        width: client.width & !1,
+        height: client.height & !1,
+    };
+    ((aligned.width, aligned.height) != current).then_some(aligned)
 }
 
 /// The UI scale for the main virtual display: the HiDPI policy's (2 for a
@@ -1891,10 +1896,10 @@ pub(crate) mod macos {
     };
     use screencapturekit::stream::delegate_trait::ErrorHandler;
 
-    /// SCK's surface-pool depth: its default (3) plus one for the frame the
-    /// flush burst keeps retained (`ScreenCaptureUpdates::last_frame`), so
-    /// holding it doesn't shrink the headroom SCK had before.
-    pub(crate) const SCK_QUEUE_DEPTH: u32 = 4;
+    /// SCK's surface-pool depth: sized to 8 (matching NV12 mode) so zero-copy
+    /// retention across `SampleQueue`, `ProgressiveMailbox`, and `last_frame`
+    /// never starves WindowServer's `IOSurface` pool at 60 fps.
+    pub(crate) const SCK_QUEUE_DEPTH: u32 = 8;
 
     /// SCK's surface-pool depth in NV12 mode (its maximum). There the encoder
     /// holds capture surfaces too — VideoToolbox retains each frame until it is
@@ -2489,12 +2494,16 @@ pub(crate) mod macos {
                 self.egfx_pending_frame = false;
                 return;
             };
-            match submit_to_gfx(gfx, pb, self.nv12, true, false) {
+            match submit_to_gfx(gfx, pb, self.nv12, None, true, false) {
                 Ok(true) => {
                     self.egfx_pending_frame = false;
                     self.seeded = true;
                     self.first_egfx_frame_sent = true;
-                    self.flush_remaining = self.flush_frames;
+                    self.flush_remaining = if gfx.needs_flush_frames() {
+                        self.flush_frames
+                    } else {
+                        0
+                    };
                     tracing::info!(
                         dropped_bitmap_updates = queued - self.pending.len(),
                         "EGFX ready — re-sent the pre-EGFX frame over H.264"
@@ -2554,12 +2563,16 @@ pub(crate) mod macos {
             };
             // `submit_to_gfx` hands the buffer over as NV12 or locks it as BGRA,
             // matching the capture format (`--capture-nv12`).
-            match submit_to_gfx(gfx, pb, self.nv12, true, false) {
+            match submit_to_gfx(gfx, pb, self.nv12, None, true, false) {
                 Ok(true) => {
                     self.held_frame = false;
                     self.seeded = true;
                     self.first_egfx_frame_sent = true;
-                    self.flush_remaining = self.flush_frames;
+                    self.flush_remaining = if gfx.needs_flush_frames() {
+                        self.flush_frames
+                    } else {
+                        0
+                    };
                     tracing::debug!("EGFX ready — submitted the frame held during the negotiation");
                 }
                 Ok(false) if gfx.hold_legacy(self.started_at) => {}
@@ -2969,36 +2982,94 @@ pub(crate) mod macos {
         });
     }
 
-    /// Hand one captured frame to the H.264 pipeline: the buffer itself in NV12
-    /// mode, its locked BGRA bytes otherwise. A flush re-submits the last
-    /// frame, so no tile changed (lossless text refinement, see
-    /// `crate::refine`). Same return contract as
-    /// [`crate::h264::Gfx::submit_bgra`].
+    /// Convert ScreenCaptureKit pixel-space `CGRect`s into clamped integer
+    /// [`crate::progressive_egfx::DamageRect`]s using conservative outward
+    /// rounding (`floor` on min, `ceil` on max) so fractional bounds never
+    /// clip a border pixel.
+    fn cg_rects_to_damage(
+        rects: &[CGRect],
+        pb_width: u16,
+        pb_height: u16,
+    ) -> Vec<crate::progressive_egfx::DamageRect> {
+        let max_w = f64::from(pb_width);
+        let max_h = f64::from(pb_height);
+        let mut out = Vec::with_capacity(rects.len());
+        for r in rects {
+            let origin = r.origin();
+            let size = r.size();
+            if size.width <= 0.0 || size.height <= 0.0 {
+                continue;
+            }
+            let x0 = origin.x.clamp(0.0, max_w).floor() as u16;
+            let y0 = origin.y.clamp(0.0, max_h).floor() as u16;
+            let x1 = (origin.x + size.width).clamp(0.0, max_w).ceil() as u16;
+            let y1 = (origin.y + size.height).clamp(0.0, max_h).ceil() as u16;
+            if x0 < x1 && y0 < y1 {
+                out.push(crate::progressive_egfx::DamageRect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                });
+            }
+        }
+        out
+    }
+
+    /// Build progressive damage rectangles from `lost` + `current` without
+    /// consuming `lost` (in case `submit_to_gfx` reports EGFX isn't ready yet).
+    fn progressive_damage_for_sample(
+        lost: &LostDamage,
+        current: Option<&[CGRect]>,
+        pb_width: u16,
+        pb_height: u16,
+    ) -> Option<Vec<crate::progressive_egfx::DamageRect>> {
+        let cur = current?;
+        match lost {
+            LostDamage::Full => None,
+            LostDamage::Nothing => Some(cg_rects_to_damage(cur, pb_width, pb_height)),
+            LostDamage::Rects(prev) => {
+                if prev.len() + cur.len() > MAX_LOST_RECTS {
+                    None
+                } else {
+                    let mut out = cg_rects_to_damage(prev, pb_width, pb_height);
+                    out.extend(cg_rects_to_damage(cur, pb_width, pb_height));
+                    Some(out)
+                }
+            }
+        }
+    }
+
+    /// Hand one captured frame to the EGFX pipeline: NV12 buffer in NV12 mode,
+    /// zero-copy `CVPixelBuffer` (+ optional OS damage rects) on regular frames,
+    /// or locked BGRA with an empty `TileGrid` on H.264 flush re-submits.
     fn submit_to_gfx(
         gfx: &crate::h264::Gfx,
         pixel_buffer: &CVPixelBuffer,
         nv12: bool,
+        damage: Option<Vec<crate::progressive_egfx::DamageRect>>,
         request_keyframe: bool,
         flush: bool,
     ) -> Result<bool> {
         if nv12 {
             return gfx.submit_nv12(pixel_buffer, request_keyframe, flush);
         }
+        if !flush {
+            return gfx.submit_bgra_pixel_buffer(pixel_buffer, damage, request_keyframe);
+        }
         let guard = pixel_buffer
             .lock(CVPixelBufferLockFlags::READ_ONLY)
             .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
-        if flush {
-            if let (Ok(w), Ok(h)) = (u16::try_from(guard.width()), u16::try_from(guard.height())) {
-                let same = crate::refine::TileGrid::new(u32::from(w), u32::from(h));
-                return gfx.submit_bgra_tiles(
-                    guard.as_slice(),
-                    guard.bytes_per_row(),
-                    (w, h),
-                    Some(&same),
-                    request_keyframe,
-                    flush,
-                );
-            }
+        if let (Ok(w), Ok(h)) = (u16::try_from(guard.width()), u16::try_from(guard.height())) {
+            let same = crate::refine::TileGrid::new(u32::from(w), u32::from(h));
+            return gfx.submit_bgra_tiles(
+                guard.as_slice(),
+                guard.bytes_per_row(),
+                (w, h),
+                Some(&same),
+                request_keyframe,
+                flush,
+            );
         }
         gfx.submit_bgra(
             guard.as_slice(),
@@ -3358,7 +3429,7 @@ pub(crate) mod macos {
                                 if let Some(gfx) = self.gfx.as_ref() {
                                     if let Some(pb) = self.last_frame.as_ref() {
                                         if let Err(e) =
-                                            submit_to_gfx(gfx, pb, self.nv12, false, true)
+                                            submit_to_gfx(gfx, pb, self.nv12, None, false, true)
                                         {
                                             tracing::warn!(error = ?e, "EGFX flush submit_bgra failed");
                                         }
@@ -3434,6 +3505,11 @@ pub(crate) mod macos {
                     }
                 }
 
+                // Fetch SCK's pixel-space dirty_rects attachment at most once per
+                // sample (reused across keyframe_on_change, Progressive tile
+                // damage, and legacy BitmapUpdate fallback).
+                let sample_dirty = sample.dirty_rects();
+
                 // EGFX/H.264 path: submit the full frame to the encoder. Once
                 // EGFX has negotiated (`Ok(true)`), it owns the display — skip
                 // the legacy BitmapUpdate emission entirely (cursor still flows
@@ -3456,8 +3532,8 @@ pub(crate) mod macos {
                         let frame_px = u64::from(pb_width) * u64::from(pb_height);
                         // Dirty-rect area as a "how much moved" fraction (rects may
                         // be in source coords when scaling, but the ratio holds).
-                        let changed_px: u64 = sample
-                            .dirty_rects()
+                        let changed_px: u64 = sample_dirty
+                            .as_deref()
                             .map(|rects| {
                                 rects
                                     .iter()
@@ -3540,13 +3616,26 @@ pub(crate) mod macos {
                             self.last_frame = Some(pixel_buffer.clone());
                             r
                         }
-                        None => submit_to_gfx(
-                            gfx,
-                            &pixel_buffer,
-                            self.nv12,
-                            big_change || resume_keyframe,
-                            false,
-                        ),
+                        None => {
+                            let damage = if !self.nv12 && self.seeded && !self.force_full_frame {
+                                progressive_damage_for_sample(
+                                    &self.lost_damage,
+                                    sample_dirty.as_deref(),
+                                    pb_width,
+                                    pb_height,
+                                )
+                            } else {
+                                None
+                            };
+                            submit_to_gfx(
+                                gfx,
+                                &pixel_buffer,
+                                self.nv12,
+                                damage,
+                                big_change || resume_keyframe,
+                                false,
+                            )
+                        }
                     };
                     match submitted {
                         Ok(true) => {
@@ -3562,12 +3651,14 @@ pub(crate) mod macos {
                                     "first EGFX frame shipped — suppress gate now armed"
                                 );
                             }
-                            // Stash this frame and arm the flush burst so that,
-                            // once SCK goes idle after this change, we re-submit
-                            // it enough times to drain mstsc's presentation
-                            // buffer. A retain, not a copy (see `last_frame`).
+                            // Stash this frame for quiet-screen lossless refinement
+                            // (and H.264 flush burst when the client uses AVC).
                             self.last_frame = Some(pixel_buffer.clone());
-                            self.flush_remaining = self.flush_frames;
+                            self.flush_remaining = if gfx.needs_flush_frames() {
+                                self.flush_frames
+                            } else {
+                                0
+                            };
                             continue;
                         }
                         // EGFX still negotiating on this connection: do not send
@@ -3619,7 +3710,7 @@ pub(crate) mod macos {
                 let dirty = if !self.seeded || self.force_full_frame {
                     None
                 } else {
-                    lost.merge(sample.dirty_rects())
+                    lost.merge(sample_dirty)
                 };
 
                 let rects: Vec<(u16, u16, u16, u16)> = match dirty {
@@ -4185,6 +4276,38 @@ mod tests {
             Some(DesktopSize {
                 width: 1920,
                 height: 1080
+            })
+        );
+    }
+
+    #[test]
+    fn adopt_client_size_aligns_odd_dimensions_to_even() {
+        // iOS Windows App connects at 2032x1020 and then sends MS-RDPEDISP
+        // 2032x1021; aligning to even keeps 2032x1020 with no spurious resize.
+        assert_eq!(
+            adopt_client_size(
+                true,
+                (2032, 1020),
+                DesktopSize {
+                    width: 2032,
+                    height: 1021,
+                },
+            ),
+            None
+        );
+        // A genuinely new odd size adopts the even-aligned resolution.
+        assert_eq!(
+            adopt_client_size(
+                true,
+                (1920, 1080),
+                DesktopSize {
+                    width: 2033,
+                    height: 1021,
+                },
+            ),
+            Some(DesktopSize {
+                width: 2032,
+                height: 1020,
             })
         );
     }

@@ -1,6 +1,8 @@
 # macrdp
 
-[![Latest release](https://img.shields.io/github/v/release/clintcan/macrdp?sort=semver&label=release)](https://github.com/clintcan/macrdp/releases/latest)
+> 🇨🇳 **[iPad / iPhone 原生多点触控 + Apple Silicon Retina 增强版：中文一键安装说明 (README_CN.md)](README_CN.md)** ｜ 📦 **[直接下载 Apple Silicon `.dmg` 安装包 (Releases)](https://github.com/de1ta01823-code/macrdp/releases/latest)**
+
+[![Latest release](https://img.shields.io/github/v/release/de1ta01823-code/macrdp?label=release)](https://github.com/de1ta01823-code/macrdp/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/clintcan)
 
