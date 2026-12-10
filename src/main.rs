@@ -2478,6 +2478,7 @@ fn spawn_primary_overlay_watcher<T: Send + 'static>(
                                 #[cfg(target_os = "macos")]
                                 file_promise_lazy::shutdown_cleanup();
                                 rdpdr::shutdown_cleanup();
+                                virtual_display::spawn_detached_display_audio_reset();
                                 std::process::exit(DETACH_STUCK_EXIT_CODE);
                             } else {
                                 warn!(

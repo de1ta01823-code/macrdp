@@ -289,6 +289,9 @@ impl RdpsndServerHandler for MacRdpsndBackend {
     }
 
     fn stop(&mut self) {
+        if self.my_gen == 0 {
+            return;
+        }
         // Retire our capture loop, but only if it is still the active one — a
         // newer connection may have already superseded us.
         let _ = self.generation.compare_exchange(
@@ -297,6 +300,12 @@ impl RdpsndServerHandler for MacRdpsndBackend {
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
+    }
+}
+
+impl Drop for MacRdpsndBackend {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -504,8 +513,8 @@ async fn capture_loop(
         // (Re)build the audio SCStream. On a start_capture error, back off and
         // retry rather than ending the loop — a transient failure mid-session
         // must not silence the rest of the connection.
-        let stream = AsyncSCStream::new(&filter, &config, 2, SCStreamOutputType::Audio);
-        if let Err(e) = stream.start_capture() {
+        let raw_stream = AsyncSCStream::new(&filter, &config, 2, SCStreamOutputType::Audio);
+        if let Err(e) = raw_stream.start_capture() {
             consecutive_failures = consecutive_failures.saturating_add(1);
             let backoff = backoff_ms(consecutive_failures);
             warn!(
@@ -516,6 +525,22 @@ async fn capture_loop(
             tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
             continue 'reconnect;
         }
+        // RAII guard ensures `[SCStream stopCapture]` always runs on any return,
+        // break, continue, or error path — preventing orphaned AudioTaps in
+        // `replayd` / `coreaudiod` after client disconnect.
+        struct RunningAudioStream(screencapturekit::async_api::AsyncSCStream);
+        impl std::ops::Deref for RunningAudioStream {
+            type Target = screencapturekit::async_api::AsyncSCStream;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl Drop for RunningAudioStream {
+            fn drop(&mut self) {
+                let _ = self.0.stop_capture();
+            }
+        }
+        let stream = RunningAudioStream(raw_stream);
         debug!(my_gen, "audio capture started");
         // A fresh format line per (re)start doubles as a "stream healthy again"
         // marker in the log.
@@ -528,8 +553,28 @@ async fn capture_loop(
         loop {
             if generation.load(Ordering::SeqCst) != my_gen {
                 debug!(my_gen, "audio capture loop superseded; exiting");
-                let _ = stream.stop_capture();
+                drop(stream);
                 break 'reconnect;
+            }
+            // Check channel liveness even while the Mac is silent (`SilenceGate`
+            // skips `try_send` during digital silence), so an abrupt client
+            // disconnect tears down the SCK AudioTap immediately.
+            if audio_s.is_none() {
+                audio_s = audio_sender.lock().unwrap().clone();
+            }
+            if let Some(audio_ref) = audio_s.as_ref() {
+                if audio_ref.is_closed() {
+                    debug!(my_gen, "audio channel closed; stopping capture");
+                    return Ok(());
+                }
+            } else {
+                if s.is_none() {
+                    s = sender.lock().unwrap().clone();
+                }
+                if s.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    debug!(my_gen, "server event channel closed; stopping capture");
+                    return Ok(());
+                }
             }
             // Manual A/V resync hotkey (Ctrl+Alt+Shift+R, set in input.rs via
             // crate::RESYNC_AUDIO): rebuild the SCK stream now. The brief capture
@@ -542,7 +587,7 @@ async fn capture_loop(
             // before that can go on delivering only zeros (live 2026-11-30),
             // so bind again to the settled display.
             if crate::REBIND_AUDIO.swap(false, Ordering::Relaxed) {
-                let _ = stream.stop_capture();
+                drop(stream);
                 consecutive_failures = 0;
                 match audio_filter(target_display_id).await {
                     Ok(f) => filter = f,
@@ -556,7 +601,7 @@ async fn capture_loop(
                 continue 'reconnect;
             }
             if crate::RESYNC_AUDIO.swap(false, Ordering::Relaxed) {
-                let _ = stream.stop_capture();
+                drop(stream);
                 consecutive_failures = 0;
                 info!(
                     my_gen,
@@ -568,7 +613,7 @@ async fn capture_loop(
                 // SCK stopped delivering. Stop, back off, and rebuild rather
                 // than ending the loop (which would silence audio for the rest
                 // of the session).
-                let _ = stream.stop_capture();
+                drop(stream);
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 let backoff = backoff_ms(consecutive_failures);
                 warn!(

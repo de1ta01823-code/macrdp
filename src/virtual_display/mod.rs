@@ -16,17 +16,51 @@ mod private_api;
 pub use macos::{
     arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display,
     online_display_ids, right_edge_excluding, run_arrange_helper, run_select_mode_helper,
-    screen_is_locked, shield_keeps_physical_main, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay, ARRANGE_ARG,
-    FOR_SESSION_ARG, SELECT_MODE_ARG,
+    screen_is_locked, shield_keeps_physical_main, spawn_detached_display_audio_reset,
+    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
+    ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG, SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
     arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display_ids,
-    right_edge_excluding, screen_is_locked, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay,
+    right_edge_excluding, screen_is_locked, spawn_detached_display_audio_reset,
+    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
+    ShieldedPrimary, VirtualDisplay,
 };
+
+/// Build a 48 kHz, 16-bit stereo PCM RIFF/WAVE payload filled with pure digital
+/// zeros (`0x0000`). Used after `--detach-primary` re-enables a DisplayPort /
+/// HDMI / Thunderbolt monitor whose onboard audio DAC woke from `CGSConfigureDisplayEnabled`
+/// without a CoreAudio stream start/stop (which leaves some 4K/5K monitor amps
+/// unclocked and buzzing until an audio stream starts and stops cleanly).
+fn build_silent_wav_48k_stereo(duration_ms: u32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+    const BITS_PER_SAMPLE: u16 = 16;
+    const BLOCK_ALIGN: u16 = CHANNELS * (BITS_PER_SAMPLE / 8);
+    const BYTE_RATE: u32 = SAMPLE_RATE * (BLOCK_ALIGN as u32);
+
+    let num_frames = (u64::from(SAMPLE_RATE) * u64::from(duration_ms) / 1_000) as u32;
+    let data_len = num_frames.saturating_mul(u32::from(BLOCK_ALIGN));
+    let riff_size = 36u32.saturating_add(data_len);
+
+    let mut out = vec![0u8; 44 + data_len as usize];
+    out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    out[8..12].copy_from_slice(b"WAVE");
+    out[12..16].copy_from_slice(b"fmt ");
+    out[16..20].copy_from_slice(&16u32.to_le_bytes());
+    out[20..22].copy_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    out[22..24].copy_from_slice(&CHANNELS.to_le_bytes());
+    out[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out[28..32].copy_from_slice(&BYTE_RATE.to_le_bytes());
+    out[32..34].copy_from_slice(&BLOCK_ALIGN.to_le_bytes());
+    out[34..36].copy_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+    out[36..40].copy_from_slice(b"data");
+    out[40..44].copy_from_slice(&data_len.to_le_bytes());
+    out
+}
 
 /// When the virtual display runs HiDPI (`--virtual-display-hidpi`).
 #[derive(Clone, Debug)]
@@ -1551,6 +1585,10 @@ mod macos {
             any.complete_configuration(&config, CGConfigureOption::ConfigureForAppOnly)
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (disable-tx): CGError {e}"))?;
 
+            // Cancel any post-disconnect DisplayPort/HDMI audio silence reset
+            // still polling from an earlier session.
+            DETACH_AUDIO_RESET_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
             tracing::info!(
                 detached_count = detached.len(),
                 "physical displays detached"
@@ -1653,38 +1691,240 @@ mod macos {
             // Now the displays are live again; queue origin restores in a
             // second transaction. Best-effort — a wrong origin is far less
             // bad than a dark display.
-            let config = match any.begin_configuration() {
-                Ok(c) => c,
+            match any.begin_configuration() {
+                Ok(config) => {
+                    for (id, origin) in &self.detached {
+                        let _ = CGDisplay::new(*id).configure_display_origin(
+                            &config, origin.0, origin.1,
+                        );
+                    }
+                    let _ = CGDisplay::new(super::current_id(self.virtual_id))
+                        .configure_display_origin(
+                            &config,
+                            self.virtual_old_origin.0,
+                            self.virtual_old_origin.1,
+                        );
+                    if let Err(e) =
+                        any.complete_configuration(&config, CGConfigureOption::ConfigureForAppOnly)
+                    {
+                        tracing::warn!(
+                            "displays re-enabled but reposition-tx failed (CGError {e}); \
+                             layout will revert to original on process exit"
+                        );
+                    } else {
+                        tracing::info!(
+                            detached_count = self.detached.len(),
+                            "re-enabled detached displays and restored layout"
+                        );
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(
                         "displays re-enabled but could not begin reposition-tx \
                          (CGError {e}); layout will be wrong until logout"
                     );
+                }
+            }
+
+            // Flush a short all-zero PCM stream once any DisplayPort / HDMI /
+            // Thunderbolt monitor audio device comes back online, re-locking and
+            // cleanly muting onboard monitor DACs that wake up buzzing after a
+            // software `CGSConfigureDisplayEnabled` toggle while macOS is idle.
+            schedule_display_audio_silence_reset();
+        }
+    }
+
+    static DETACH_AUDIO_RESET_EPOCH: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const std::ffi::c_void,
+            io_data_size: *mut u32,
+            out_data: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    fn query_coreaudio_u32(object_id: u32, selector: [u8; 4]) -> Option<u32> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: u32::from_be_bytes(selector),
+            m_scope: u32::from_be_bytes(*b"glob"),
+            m_element: 0,
+        };
+        let mut val: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                object_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut val as *mut u32).cast(),
+            )
+        };
+        (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(val)
+    }
+
+    /// Returns `(device_id, transport_fourcc)` if the current macOS default
+    /// audio output device rides DisplayPort, HDMI, or Thunderbolt.
+    fn default_display_audio_output() -> Option<(u32, u32)> {
+        const SYSTEM_OBJECT: u32 = 1;
+        const TRANSPORT_DP: u32 = u32::from_be_bytes(*b"dprt");
+        const TRANSPORT_HDMI: u32 = u32::from_be_bytes(*b"hdmi");
+        const TRANSPORT_TB: u32 = u32::from_be_bytes(*b"thun");
+
+        let dev_id = query_coreaudio_u32(SYSTEM_OBJECT, *b"dOut")?;
+        if dev_id == 0 {
+            return None;
+        }
+        let transport = query_coreaudio_u32(dev_id, *b"tran")?;
+        matches!(transport, TRANSPORT_DP | TRANSPORT_HDMI | TRANSPORT_TB)
+            .then_some((dev_id, transport))
+    }
+
+    fn is_audio_device_running(dev_id: u32) -> Option<bool> {
+        query_coreaudio_u32(dev_id, *b"gone").map(|v| v != 0)
+    }
+
+    fn ensure_silent_wav_file() -> Option<std::path::PathBuf> {
+        let uid = unsafe { libc::geteuid() };
+        let path = std::env::temp_dir().join(format!("macrdp-dp-silence-{uid}.wav"));
+        let wav = super::build_silent_wav_48k_stereo(250);
+        if std::fs::metadata(&path)
+            .map(|m| m.len() == wav.len() as u64)
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "macrdp-dp-silence-{uid}.{}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, &wav).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            Some(path)
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            None
+        }
+    }
+
+    fn fourcc_ascii(v: u32) -> String {
+        v.to_be_bytes()
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' })
+            .collect()
+    }
+
+    fn sleep_unless_cancelled(total: Duration, step: Duration, epoch: u64) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < total {
+            if DETACH_AUDIO_RESET_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                return false;
+            }
+            let rem = total.saturating_sub(start.elapsed());
+            std::thread::sleep(rem.min(step));
+        }
+        DETACH_AUDIO_RESET_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch
+    }
+
+    fn schedule_display_audio_silence_reset() {
+        let epoch = DETACH_AUDIO_RESET_EPOCH
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let _ = std::thread::Builder::new()
+            .name("macrdp-dp-audio-reset".into())
+            .spawn(move || {
+                let Some(wav_path) = ensure_silent_wav_file() else {
+                    return;
+                };
+                // Wait up to 15 s for DisplayPort / HDMI link training + EDID/ELD
+                // hotplug to switch the default output device back to the monitor.
+                let mut found = None;
+                for _ in 0..30 {
+                    if DETACH_AUDIO_RESET_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                        return;
+                    }
+                    if let Some(hit) = default_display_audio_output() {
+                        found = Some(hit);
+                        break;
+                    }
+                    if !sleep_unless_cancelled(
+                        Duration::from_millis(500),
+                        Duration::from_millis(250),
+                        epoch,
+                    ) {
+                        return;
+                    }
+                }
+                if found.is_none() {
                     return;
                 }
-            };
-            for (id, origin) in &self.detached {
-                let _ = CGDisplay::new(*id).configure_display_origin(&config, origin.0, origin.1);
-            }
-            let _ = CGDisplay::new(super::current_id(self.virtual_id)).configure_display_origin(
-                &config,
-                self.virtual_old_origin.0,
-                self.virtual_old_origin.1,
-            );
-            if let Err(e) =
-                any.complete_configuration(&config, CGConfigureOption::ConfigureForAppOnly)
-            {
-                tracing::warn!(
-                    "displays re-enabled but reposition-tx failed (CGError {e}); \
-                     layout will revert to original on process exit"
-                );
-            } else {
-                tracing::info!(
-                    detached_count = self.detached.len(),
-                    "re-enabled detached displays and restored layout"
-                );
-            }
-        }
+                // Let the monitor's internal scaler + amplifier rail finish waking
+                // up after DP link lock, then flush 250 ms of digital zeros (and
+                // repeat once 2.5 s later in case an on-screen wake banner delayed
+                // amp unmute). Skip whenever another app is already playing audio.
+                for (pass, delay_ms) in [(1u8, 900u64), (2u8, 2500u64)] {
+                    if !sleep_unless_cancelled(
+                        Duration::from_millis(delay_ms),
+                        Duration::from_millis(150),
+                        epoch,
+                    ) {
+                        return;
+                    }
+                    let Some((dev_id, transport)) = default_display_audio_output() else {
+                        return;
+                    };
+                    if is_audio_device_running(dev_id) == Some(false) {
+                        let ok = std::process::Command::new("/usr/bin/afplay")
+                            .arg(&wav_path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        tracing::info!(
+                            audio_device_id = dev_id,
+                            transport = %fourcc_ascii(transport),
+                            pass,
+                            ok,
+                            "flushed digital silence to reset DisplayPort/HDMI audio DAC after detach restore"
+                        );
+                    }
+                }
+            });
+    }
+
+    /// Out-of-process fallback for `#168` (`DETACH_STUCK_EXIT_CODE`), where
+    /// `macrdp` exits so `launchd` restarts a fresh process and macOS reverts
+    /// the `ForAppOnly` display disable on exit.
+    pub fn spawn_detached_display_audio_reset() {
+        use std::os::unix::process::CommandExt;
+        let Some(wav_path) = ensure_silent_wav_file() else {
+            return;
+        };
+        let _ = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 3; /usr/bin/afplay \"$1\" >/dev/null 2>&1; sleep 4; /usr/bin/afplay \"$1\" >/dev/null 2>&1")
+            .arg("macrdp-dp-audio-reset")
+            .arg(wav_path.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn();
     }
 
     // CGSetDisplayTransferByFormula / CGDisplayRestoreColorSyncSettings —
@@ -2723,6 +2963,8 @@ mod stub {
         false
     }
 
+    pub fn spawn_detached_display_audio_reset() {}
+
     pub fn arrange_displays_for_session(_origins: &[(u32, i32, i32)]) -> Result<()> {
         Ok(())
     }
@@ -3275,5 +3517,26 @@ mod tests {
         assert_eq!(current_id(90_017), 90_023);
         assert_eq!(current_id(90_021), 90_023);
         assert_eq!(current_id(90_023), 90_023);
+    }
+
+    #[test]
+    fn silent_wav_48k_stereo_has_valid_riff_pcm_header_and_zero_samples() {
+        let wav = build_silent_wav_48k_stereo(250);
+        // 250 ms @ 48 kHz = 12,000 stereo 16-bit frames = 48,000 bytes + 44-byte header.
+        assert_eq!(wav.len(), 44 + 48_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 36 + 48_000);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 192_000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 48_000);
+        assert!(wav[44..].iter().all(|&b| b == 0));
     }
 }
